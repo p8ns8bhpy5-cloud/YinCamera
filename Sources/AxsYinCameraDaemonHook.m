@@ -300,8 +300,6 @@ static void axs_yincamera_installOne(Method method, Class cls, SEL sel, BOOL isC
 
 // 扫描单个类的实例方法 + 类方法，命中目标 selector 即挂接。
 static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relatedMethods) {
-    NSString *clsName = NSStringFromClass(cls);
-
     unsigned int instCount = 0;
     Method *instMethods = class_copyMethodList(cls, &instCount);
     for (unsigned int i = 0; i < instCount; i++) {

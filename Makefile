@@ -9,7 +9,9 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = AxsYinCamera
 AxsYinCamera_FILES = $(wildcard Hooks/*.xm Sources/*.m)
-AxsYinCamera_CFLAGS = -fobjc-arc -I./Headers -I./Sources
+# -Wno-unused-*：迭代中的插件保留了若干备用方法/诊断变量，未使用不影响运行，
+# 避免 Theos 默认 -Werror 把“未使用变量/函数”提升为编译失败。
+AxsYinCamera_CFLAGS = -fobjc-arc -I./Headers -I./Sources -Wno-unused-variable -Wno-unused-function -Wno-unused-const-variable
 AxsYinCamera_FRAMEWORKS = UIKit Foundation CoreFoundation AVFoundation AVFAudio AudioToolbox CoreMedia CoreGraphics QuartzCore Photos CoreLocation
 
 # NathanLR + ElleKit 进程内只有 libellekit，没有 CydiaSubstrate.framework。
