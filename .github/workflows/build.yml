@@ -46,7 +46,7 @@ jobs:
       - name: Bump Package Version
         id: bump
         run: |
-          VERSION="5.2.0-${{ github.run_number }}"
+          VERSION="5.3.0-${{ github.run_number }}"
           echo "Using version: $VERSION"
           sed -i '' "s/^Version: .*/Version: ${VERSION}/" control
           echo "package_version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -85,7 +85,7 @@ jobs:
           echo "=== .deb files ==="
           find ./packages -name "*.deb" -type f
 
-      - name: Verify TweakInject layout
+      - name: Verify DynamicLibraries layout
         run: |
           set -euo pipefail
           DEB="$(ls ./packages/*.deb | head -1)"
@@ -96,12 +96,18 @@ jobs:
           dpkg-deb -c "$DEB" > "$LIST"
           echo "=== deb contents ==="
           cat "$LIST"
-          if ! grep -q 'var/jb/usr/lib/TweakInject/AxsYinCamera.dylib' "$LIST"; then
-            echo "::error::dylib 未安装到 var/jb/usr/lib/TweakInject（NathanLR+ElleKit 只扫描该目录）"
+          # v5.3：必须在 DynamicLibraries（与 K2gecamen/SneakyCam/StealthCam v22 一致），
+          # 这是 NathanLR v2 注入 mediaserverd/cameracaptured 守护进程所扫描的目录。
+          if ! grep -q 'var/jb/Library/MobileSubstrate/DynamicLibraries/AxsYinCamera.dylib' "$LIST"; then
+            echo "::error::dylib 未安装到 var/jb/Library/MobileSubstrate/DynamicLibraries（守护进程注入所需）"
             exit 1
           fi
-          if grep -q 'MobileSubstrate/DynamicLibraries/AxsYinCamera.dylib' "$LIST"; then
-            echo "::error::dylib 仍残留在 MobileSubstrate/DynamicLibraries"
+          if ! grep -q 'var/jb/Library/MobileSubstrate/DynamicLibraries/AxsYinCamera.plist' "$LIST"; then
+            echo "::error::filter plist 未与 dylib 同目录安装"
+            exit 1
+          fi
+          if grep -q 'var/jb/usr/lib/TweakInject/AxsYinCamera.dylib' "$LIST"; then
+            echo "::error::dylib 不应出现在 TweakInject（v5.3 统一 DynamicLibraries）"
             exit 1
           fi
           if ! grep -q 'var/jb/Library/PreferenceLoader/Preferences/AxsYinCameraPrefs.plist' "$LIST"; then
@@ -112,7 +118,7 @@ jobs:
             echo "::error::设置面板 Root.plist 缺失"
             exit 1
           fi
-          echo "✓ dylib/plist 位于 var/jb/usr/lib/TweakInject，面板与 PreferenceLoader 入口齐全"
+          echo "✓ dylib/plist 位于 DynamicLibraries（filter 含 mediaserverd/cameracaptured），面板齐全"
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4

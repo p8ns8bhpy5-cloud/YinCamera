@@ -10,10 +10,11 @@ fix_deb_owner.py — 越狱 deb 打包后处理（AxsYinCamera 通用版）。
    fakeroot/fauxsu 时会以构建用户(uid=501)运行 dm.pl，导致 deb 内属主为
    501:20；越狱包规范应为 root:wheel，个别注入器/安装器可能拒绝加载。
 
-2) 不做任何路径迁移：YinCamera 的 dylib/plist 安装路径由 Makefile 的
-   AxsYinCamera_INSTALL_PATH=/usr/lib/TweakInject 直接指定（最终位于
-   var/jb/usr/lib/TweakInject，NathanLR+ElleKit 只扫描该目录）。本脚本只
-   归零属主并注入 postinst，原样保留 Theos 打包出的目录结构。
+2) 不做任何路径迁移：YinCamera 的 dylib/plist 由 roothide/theos 默认安装到
+   var/jb/Library/MobileSubstrate/DynamicLibraries/（与 K2gecamen/SneakyCam/
+   AxsStealthCam v22 完全一致，是 NathanLR v2 注入 mediaserverd/cameracaptured
+   守护进程所扫描的目录）。本脚本只归零属主并注入 postinst，原样保留 Theos
+   打包出的目录结构。
 
 不改变压缩格式（Theos rootless 产物为 control.tar.gz + data.tar.lzma，
 lzma 已在目标设备验证可安装），仅解析 ar、解压 tar、归零属主、注入脚本、
@@ -32,8 +33,8 @@ import tarfile
 AR_MAGIC = b"!<arch>\n"
 AR_FMAG = b"`\n"
 
-# 注意：YinCamera 不做路径迁移；dylib/plist 安装路径完全由 Makefile 的
-# AxsYinCamera_INSTALL_PATH 决定（/usr/lib/TweakInject）。此常量仅作历史对照，未使用。
+# 注意：YinCamera 不做路径迁移；dylib/plist 由 roothide/theos 默认输出到
+# var/jb/Library/MobileSubstrate/DynamicLibraries/。此常量仅作历史对照，未使用。
 DYN_DIR = "var/jb/Library/MobileSubstrate/DynamicLibraries/"
 
 # 安装后脚本：强制注入到 control.tar（./postinst，root:root 0755）。

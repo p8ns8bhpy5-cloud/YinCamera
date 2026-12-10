@@ -15,6 +15,8 @@ static NSString *const AxsYinCameraNotifyStopAudio     = @"com.axs.yincamera.sto
 static NSString *const AxsYinCameraNotifyDiagnose      = @"com.axs.yincamera.diagnose";
 static NSString *const AxsYinCameraNotifyPing          = @"com.axs.yincamera.ping";
 static NSString *const AxsYinCameraNotifyState         = @"com.axs.yincamera.state";
+// 采集前保活兜底：SB 手势/面板触发时广播，守护进程收到后立即补扫一次 FigCapture hook。
+static NSString *const AxsYinCameraNotifyEnsureHook    = @"com.axs.yincamera.ensureHook";
 
 // 跨进程共享状态文件（CC 模块启动时读取初始状态，主 dylib 状态变化时覆写）。
 static NSString *const AxsYinCameraStatePath = @"/var/mobile/Library/YinCamera.state.plist";

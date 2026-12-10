@@ -1,8 +1,8 @@
 Package: com.axs.yincamera
 Name: 隐相机
-Version: 5.2.0
+Version: 5.3.0
 Architecture: iphoneos-arm64
-Description: 后台/锁屏静默拍照、录像的隐私相机（第一步：拍照/录像开关与后台能力验证）
+Description: 后台/锁屏静默拍照、录像的隐私相机（v5.3：SpringBoard采集 + mediaserverd服务端保活，对标K2gecamen/SneakyCam）
 Maintainer: Axs
 Author: Axs
 Section: Axs-Tweaks

@@ -240,7 +240,7 @@
 			<key>default</key>
 			<true/>
 			<key>footerText</key>
-			<string>拦截系统在锁屏时撤销相机会话，尽量保证后台录像不中断；后台能否成立还取决于注入与保活补丁，请看日志。</string>
+			<string>v5.3 由 mediaserverd/cameracaptured 服务端 hook 阻止锁屏/后台撤销相机；请先用下方「检测守护进程注入」确认守护进程已注入。</string>
 		</dict>
 
 		<dict>
@@ -249,7 +249,15 @@
 			<key>label</key>
 			<string>测试与诊断</string>
 			<key>footerText</key>
-			<string>先打开「启用隐相机」和对应功能开关，再点测试；测试后会弹出最近日志，也可随时点「查看日志尾部」。</string>
+			<string>建议先点「检测守护进程注入」确认 mediaserverd 已注入，再打开总开关与功能开关测试；测试后弹出最近日志。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>检测守护进程注入</string>
+			<key>action</key>
+			<string>axs_yincamera_checkDaemon:</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -311,7 +319,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>隐相机 v5.2.0 · 照片/视频目录 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>隐相机 v5.3.0 · SpringBoard采集 + mediaserverd服务端保活 · 目录 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
 		</dict>
 
 	</array>

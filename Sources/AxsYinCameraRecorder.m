@@ -1,6 +1,5 @@
 #import "AxsYinCameraRecorder.h"
 #import "AxsYinCameraConfig.h"
-#import "AxsYinCameraController.h"
 #import "AxsYinCameraTrace.h"
 #import "AxsYinCameraCommon.h"
 #import <UIKit/UIKit.h>
@@ -260,9 +259,9 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 // startRunning 重试（相机可能被短暂占用；重试间隔 0.5 秒，共 3 次）。
 - (BOOL)axs_yincamera_tryStartRunning:(NSString *)tag {
     for (int attempt = 1; attempt <= 3; attempt++) {
-        // v12：每次尝试前补装策略补丁。私有监控类随 Celestial 惰性加载，
-        // 第一次建会话会强制其注册进 runtime，此后的尝试即可命中。
-        axs_yincamera_installPolicyPatch();
+        // v5.3：后台保活改由 mediaserverd/cameracaptured 守护进程内的
+        // AxsYinCameraDaemonHook 在服务端完成（见 Controller 双进程分流），
+        // SpringBoard 客户端不再安装已证明无效的 FigCapture 补丁。
         [self.session startRunning];
         if (self.session.isRunning) {
             if (attempt > 1) axs_yincamera_log(@"[%@] 第 %d 次尝试进入 running 成功", tag, attempt);
@@ -885,6 +884,9 @@ didFinishProcessingPhoto:(AVCapturePhoto *)photo
     if (!url) url = [self axs_yincamera_outputURLForType:@"photo" ext:@"jpg"];
     if (data) {
         [data writeToURL:url atomically:YES];
+        // 采集在 SpringBoard(mobile) 内执行，通常本就是 mobile 属主；
+        // 仍统一归还 501:501，兼容个别以 root 上下文运行的注入场景。
+        axs_yincamera_chownToMobile(url.path);
         axs_yincamera_log(@"[photo] 已保存: %@ (%lu bytes)", url.path, (unsigned long)data.length);
         [self axs_yincamera_saveImageToLibrary:url];
     } else {

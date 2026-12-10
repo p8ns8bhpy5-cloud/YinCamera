@@ -1,9 +1,12 @@
 #!/bin/sh
-# AxsYinCamera（隐相机）安装后脚本：
-# 采集引擎与音量键主逻辑运行在 SpringBoard 进程；mediaserverd/cameracaptured 等
-# 守护进程仅在 NathanLR 开启 daemon 注入时承载 FigCapture 保活双保险。
-# 安装/升级后重启这些进程与 SpringBoard，确保新 dylib 被加载。
-# killall 与 launchctl kickstart 双通道兜底；任何一步失败都不阻塞安装（|| true）。
+# AxsYinCamera（隐相机）安装后脚本（v5.3 双进程架构）：
+#  - SpringBoard 进程负责音量键手势与 AVCaptureSession 采集；
+#  - mediaserverd / cameracaptured / replayd 守护进程负责服务端 FigCapture 保活 hook。
+# 安装/升级后必须重启这些守护进程，让 NathanLR 重新注入新 dylib；同时重启 SpringBoard
+# 让桌面侧加载新 dylib。任何一步失败都不阻塞安装（|| true）。
+#
+# 重要：若安装后日志里仍没有 [MS]/[CAP] 开头的行，说明守护进程未被注入。
+# 请用最稳妥流程：安装 deb → 重启手机 → 重新越狱（NathanLR v2，开启 daemon 注入）。
 
 KILLALL=""
 for c in /var/jb/usr/bin/killall /var/jb/bin/killall /usr/bin/killall /bin/killall; do
@@ -15,21 +18,23 @@ for c in /var/jb/bin/launchctl /var/jb/usr/bin/launchctl /bin/launchctl /usr/bin
     if [ -x "$c" ]; then LAUNCHCTL="$c"; break; fi
 done
 
-for p in mediaserverd cameracaptured; do
+# 相机相关守护进程：iOS17 主要是 mediaserverd，iOS26+ 相机采集服务迁移到 cameracaptured，
+# replayd 为录屏/回放守护；逐个重启，任一不存在都不报错。
+for p in mediaserverd cameracaptured replayd; do
     if [ -n "$KILLALL" ]; then
         "$KILLALL" -9 "$p" 2>/dev/null
     fi
-    # kickstart -k 直接重启 launchd 服务（killall 失效时的兜底通道）。
     if [ -n "$LAUNCHCTL" ]; then
         "$LAUNCHCTL" kickstart -k "system/com.apple.${p}" 2>/dev/null
     fi
 done
 
+# 重启 SpringBoard，让桌面侧（手势 + 采集）加载新 dylib。
 if [ -n "$KILLALL" ]; then
     "$KILLALL" SpringBoard 2>/dev/null
 fi
 
-# v10.2.2 标记文件：供插件在运行时确认 dpkg 是否执行过安装脚本（重启过守护进程）。
+# postinst 标记：供插件运行时确认 dpkg 是否执行过安装脚本。
 date "+%Y-%m-%d %H:%M:%S" > /var/mobile/Library/YinCamera.postinst 2>/dev/null
 chmod 644 /var/mobile/Library/YinCamera.postinst 2>/dev/null
 

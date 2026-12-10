@@ -4,21 +4,21 @@
 <dict>
 	<key>Filter</key>
 	<dict>
+		<!-- SpringBoard 靠 Bundles 注入：音量键手势 + AVCaptureSession 采集。 -->
 		<key>Bundles</key>
 		<array>
 			<string>com.apple.springboard</string>
 		</array>
+		<!-- 守护进程靠 Executables 注入：在 mediaserverd/cameracaptured 服务端
+		     hook FigCaptureClientSessionMonitor，阻止后台/锁屏撤销相机。
+		     Bundles 与 Executables 为 OR 关系，同一 dylib 注入上述全部进程。 -->
 		<key>Executables</key>
 		<array>
-			<!-- 采集引擎、音量键、FigCapture 保活主逻辑都在 SpringBoard 进程
-			     （SneakyCam 已验证路线，也是 NathanLR 确定会注入的进程）。 -->
 			<string>SpringBoard</string>
 			<string>com.apple.springboard</string>
-			<!-- 后台保活双保险：若 NathanLR 开启了 daemon 注入，则在这些守护进程内
-			     也安装 FigCapture 补丁；未注入时 dylib 不会加载，自动跳过，无副作用。 -->
 			<string>mediaserverd</string>
-			<string>com.apple.Celestial</string>
 			<string>cameracaptured</string>
+			<string>com.apple.Celestial</string>
 			<string>replayd</string>
 		</array>
 	</dict>

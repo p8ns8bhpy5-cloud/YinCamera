@@ -95,24 +95,24 @@ static void axs_yincamera_respringNow(void) {
 
 - (void)axs_yincamera_testPhoto:(id)sender {
     [self axs_yincamera_postNotification:AxsYinCameraNotifyCapturePhoto];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        NSString *tail = [self axs_yincamera_logTail:14];
+        NSString *tail = [self axs_yincamera_logTail:20];
         NSString *message = tail.length
             ? [NSString stringWithFormat:@"已发送【拍照】指令，最近日志：\n\n%@\n\n照片目录：/var/mobile/Media/Camera", tail]
-            : @"已发送【拍照】指令，但暂未读到日志。\n\n请依次确认：\n1. 已安装并注销/重启，插件注入 SpringBoard\n2. 已打开「启用隐相机」和「允许拍照」\n3. 用 Filza 查看 /var/mobile/Media/Camera\n4. 日志文件 /var/mobile/Library/YinCamera.log";
+            : @"已发送【拍照】指令，但暂未读到日志。\n\n请依次确认：\n1. 已安装并重启手机后重新越狱，插件注入 SpringBoard\n2. 已打开「启用隐相机」和「允许拍照」\n3. 用 Filza 查看 /var/mobile/Media/Camera\n4. 日志文件 /var/mobile/Library/YinCamera.log";
         [self axs_yincamera_showAlertTitle:@"测试拍照" message:message];
     });
 }
 
 - (void)axs_yincamera_testVideo:(id)sender {
     [self axs_yincamera_postNotification:AxsYinCameraNotifyToggleVideo];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        NSString *tail = [self axs_yincamera_logTail:14];
+        NSString *tail = [self axs_yincamera_logTail:20];
         NSString *message = tail.length
             ? [NSString stringWithFormat:@"已发送【录像开关】指令（再点一次可停止），最近日志：\n\n%@\n\n视频目录：/var/mobile/Media/Camera", tail]
-            : @"已发送【录像开关】指令，但暂未读到日志。\n\n请依次确认：\n1. 已安装并注销/重启，插件注入 SpringBoard\n2. 已打开「启用隐相机」和「允许录像」\n3. 用 Filza 查看 /var/mobile/Media/Camera\n4. 日志文件 /var/mobile/Library/YinCamera.log";
+            : @"已发送【录像开关】指令，但暂未读到日志。\n\n请依次确认：\n1. 已安装并重启手机后重新越狱，插件注入 SpringBoard\n2. 已打开「启用隐相机」和「允许录像」\n3. 用 Filza 查看 /var/mobile/Media/Camera\n4. 日志文件 /var/mobile/Library/YinCamera.log";
         [self axs_yincamera_showAlertTitle:@"测试录像" message:message];
     });
 }
@@ -121,13 +121,63 @@ static void axs_yincamera_respringNow(void) {
     // 先发心跳确认各进程存活，再发诊断（结果写入日志）。
     [self axs_yincamera_postNotification:AxsYinCameraNotifyPing];
     [self axs_yincamera_postNotification:AxsYinCameraNotifyDiagnose];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        NSString *tail = [self axs_yincamera_logTail:20];
+        NSString *tail = [self axs_yincamera_logTail:36];
         NSString *message = tail.length
             ? [NSString stringWithFormat:@"诊断已执行，最近日志：\n\n%@", tail]
-            : @"诊断已发送，但暂未读到日志。请确认插件已注入 SpringBoard，必要时注销桌面后再试。";
+            : @"诊断已发送，但暂未读到日志。请确认插件已注入 SpringBoard，必要时重启手机重新越狱后再试。";
         [self axs_yincamera_showAlertTitle:@"运行诊断" message:message];
+    });
+}
+
+// 检测 mediaserverd / cameracaptured 等守护进程是否被注入（后台/锁屏保活的前提）。
+// 用日志字节偏移只截取本次 ping 之后的新增内容，避免历史 [MS] 行干扰判定。
+- (void)axs_yincamera_checkDaemon:(id)sender {
+    NSData *beforeData = [NSData dataWithContentsOfFile:AxsYinCameraLogPath];
+    NSUInteger beforeLen = beforeData.length;
+
+    [self axs_yincamera_postNotification:AxsYinCameraNotifyPing];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        NSData *afterData = [NSData dataWithContentsOfFile:AxsYinCameraLogPath];
+        NSString *freshText = @"";
+        if (afterData.length > beforeLen) {
+            NSData *fresh = [afterData subdataWithRange:NSMakeRange(beforeLen, afterData.length - beforeLen)];
+            NSString *decoded = [[NSString alloc] initWithData:fresh encoding:NSUTF8StringEncoding];
+            if (decoded.length) freshText = decoded;
+        }
+
+        BOOL hasMS  = [freshText containsString:@"[MS] [pong]"];
+        BOOL hasCAP = [freshText containsString:@"[CAP] [pong]"];
+        BOOL hasCEL = [freshText containsString:@"[CEL] [pong]"];
+        BOOL hasRPL = [freshText containsString:@"[RPL] [pong]"];
+
+        NSMutableArray<NSString *> *online = [NSMutableArray array];
+        if (hasMS)  [online addObject:@"mediaserverd"];
+        if (hasCAP) [online addObject:@"cameracaptured"];
+        if (hasCEL) [online addObject:@"Celestial"];
+        if (hasRPL) [online addObject:@"replayd"];
+
+        if (online.count > 0) {
+            NSString *message = [NSString stringWithFormat:
+                @"检测到相机守护进程已注入：%@\n\n这是后台/锁屏保活的关键，接下来可直接测试拍照/录像。\n\n本次心跳日志：\n%@",
+                [online componentsJoinedByString:@"、"],
+                freshText.length ? freshText : @"（无新增日志）"];
+            [self axs_yincamera_showAlertTitle:@"守护进程注入成功" message:message];
+        } else {
+            NSString *message = [NSString stringWithFormat:
+                @"没有收到 mediaserverd / cameracaptured 的心跳，后台保活暂不生效。\n\n请按顺序排查：\n"
+                @"1. 确认安装的是 v5.3.0 新版 deb（dylib 位于 DynamicLibraries）\n"
+                @"2. 重启手机后重新越狱（NathanLR v2），并在越狱设置里开启「守护进程 / Daemon 注入」\n"
+                @"3. 用 Filza 确认 /var/jb/Library/MobileSubstrate/DynamicLibraries/ 下存在 "
+                @"AxsYinCamera.dylib 与 AxsYinCamera.plist\n"
+                @"4. 重新打开本面板，再点一次本按钮\n\n"
+                @"本次新增日志：\n%@",
+                freshText.length ? freshText : @"（无新增日志，说明守护进程完全未加载本插件）"];
+            [self axs_yincamera_showAlertTitle:@"未检测到守护进程注入" message:message];
+        }
     });
 }
 
@@ -135,7 +185,7 @@ static void axs_yincamera_respringNow(void) {
     NSString *tail = [self axs_yincamera_logTail:40];
     NSString *message = tail.length
         ? [NSString stringWithFormat:@"日志尾部（最近 40 行）：\n\n%@", tail]
-        : @"还没有日志文件。\n\n请先打开「启用隐相机」，点一次「测试拍照 / 测试录像」，或注销桌面后再查看。\n日志路径：/var/mobile/Library/YinCamera.log";
+        : @"还没有日志文件。\n\n请先打开「启用隐相机」，点一次「测试拍照 / 测试录像」，或重启手机重新越狱后再查看。\n日志路径：/var/mobile/Library/YinCamera.log";
     [self axs_yincamera_showAlertTitle:@"查看日志" message:message];
 }
 

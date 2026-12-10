@@ -26,7 +26,9 @@ for scheme in "$@"; do
 done
 
 # 打包后处理：deb 内 uid/gid 归一为 root:root，并注入 scripts/postinst。
-# dylib/plist 的安装路径由 Makefile 的 AxsYinCamera_INSTALL_PATH=/usr/lib/TweakInject 保证。
+# dylib/plist 路径由 roothide/theos 默认安装到
+# var/jb/Library/MobileSubstrate/DynamicLibraries/（与 K2gecamen/SneakyCam 一致，
+# 也是 NathanLR v2 注入 mediaserverd/cameracaptured 守护进程所扫描的目录）。
 if command -v python3 >/dev/null 2>&1; then
     for deb in packages/*.deb; do
         [ -e "$deb" ] || continue

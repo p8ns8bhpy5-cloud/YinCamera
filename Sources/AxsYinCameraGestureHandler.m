@@ -2,6 +2,7 @@
 #import "AxsYinCameraConfig.h"
 #import "AxsYinCameraRecorder.h"
 #import "AxsYinCameraTrace.h"
+#import "AxsYinCameraCommon.h"
 
 // 双击判定窗口（秒）：两次同方向按下落在该窗口内即触发。
 static const NSTimeInterval kDoubleTapWindow = 0.40;
@@ -57,6 +58,10 @@ static const NSTimeInterval kDedupWindow = 0.15;
         axs_yincamera_log(@"[gesture] 总开关关闭，忽略触发 %@", action);
         return;
     }
+    // 通知守护进程在采集开始前补扫一次服务端 FigCapture hook（兜底惰性加载）。
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge CFStringRef)AxsYinCameraNotifyEnsureHook, NULL, NULL, YES);
+
     if ([action isEqualToString:@"photo"]) {
         axs_yincamera_log(@"[gesture] 音量键双击 → 拍照");
         [[AxsYinCameraRecorder axs_yincamera_sharedRecorder] axs_yincamera_capturePhoto];

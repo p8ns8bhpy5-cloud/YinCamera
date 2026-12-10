@@ -17,10 +17,12 @@ AxsYinCamera_FRAMEWORKS = UIKit Foundation CoreFoundation AVFoundation AVFAudio 
 # CydiaSubstrate；-undefined dynamic_lookup 让个别系统私有符号在运行时解析。
 AxsYinCamera_LDFLAGS = -undefined dynamic_lookup
 
-# 真机硬约束：tweak 必须安装到 /var/jb/usr/lib/TweakInject（NathanLR + ElleKit 只扫描该目录）。
-# rootless 下 Theos 会把该路径拼到 THEOS_PACKAGE_INSTALL_PREFIX(/var/jb) 之后，
-# 最终 deb 内即为 var/jb/usr/lib/TweakInject/AxsYinCamera.dylib（同名 filter plist 一并拷入）。
-AxsYinCamera_INSTALL_PATH = /usr/lib/TweakInject
+# 打包路径（v5.3 关键修正）：不设置 INSTALL_PATH，使用 roothide/theos 在 rootless
+# scheme 下的默认目录 var/jb/Library/MobileSubstrate/DynamicLibraries/。
+# 这与同机已验证可用的 K2gecamen / SneakyCam / AxsStealthCam(v22) 完全一致——
+# NathanLR v2 的守护进程（mediaserverd/cameracaptured）注入走该传统 Substrate 目录；
+# 若改回 /usr/lib/TweakInject，守护进程不会被注入（日志无 [MS]/[CAP] 行），后台相机失败。
+# 同名 filter plist 由 Theos 自动拷到 dylib 同目录。
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
