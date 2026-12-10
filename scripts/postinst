@@ -1,0 +1,36 @@
+#!/bin/sh
+# AxsYinCamera（隐相机）安装后脚本：
+# 采集引擎与音量键主逻辑运行在 SpringBoard 进程；mediaserverd/cameracaptured 等
+# 守护进程仅在 NathanLR 开启 daemon 注入时承载 FigCapture 保活双保险。
+# 安装/升级后重启这些进程与 SpringBoard，确保新 dylib 被加载。
+# killall 与 launchctl kickstart 双通道兜底；任何一步失败都不阻塞安装（|| true）。
+
+KILLALL=""
+for c in /var/jb/usr/bin/killall /var/jb/bin/killall /usr/bin/killall /bin/killall; do
+    if [ -x "$c" ]; then KILLALL="$c"; break; fi
+done
+
+LAUNCHCTL=""
+for c in /var/jb/bin/launchctl /var/jb/usr/bin/launchctl /bin/launchctl /usr/bin/launchctl; do
+    if [ -x "$c" ]; then LAUNCHCTL="$c"; break; fi
+done
+
+for p in mediaserverd cameracaptured; do
+    if [ -n "$KILLALL" ]; then
+        "$KILLALL" -9 "$p" 2>/dev/null
+    fi
+    # kickstart -k 直接重启 launchd 服务（killall 失效时的兜底通道）。
+    if [ -n "$LAUNCHCTL" ]; then
+        "$LAUNCHCTL" kickstart -k "system/com.apple.${p}" 2>/dev/null
+    fi
+done
+
+if [ -n "$KILLALL" ]; then
+    "$KILLALL" SpringBoard 2>/dev/null
+fi
+
+# v10.2.2 标记文件：供插件在运行时确认 dpkg 是否执行过安装脚本（重启过守护进程）。
+date "+%Y-%m-%d %H:%M:%S" > /var/mobile/Library/YinCamera.postinst 2>/dev/null
+chmod 644 /var/mobile/Library/YinCamera.postinst 2>/dev/null
+
+exit 0

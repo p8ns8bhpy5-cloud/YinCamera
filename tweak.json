@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "YinCamera",
+  "id": "yincamera",
+  "display_name": "隐相机",
+  "class_prefix": "AxsYinCamera",
+  "symbol_prefix": "axs_yincamera",
+  "package": "com.axs.yincamera",
+  "bundle": "com.apple.springboard",
+  "sdk_version": "16.5",
+  "minimum_ios": "15.0",
+  "preferences": true,
+  "slider": false,
+  "github_actions": true
+}

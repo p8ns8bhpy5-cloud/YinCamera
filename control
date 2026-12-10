@@ -1,0 +1,9 @@
+Package: com.axs.yincamera
+Name: 隐相机
+Version: 5.2.0
+Architecture: iphoneos-arm64
+Description: 后台/锁屏静默拍照、录像的隐私相机（第一步：拍照/录像开关与后台能力验证）
+Maintainer: Axs
+Author: Axs
+Section: Axs-Tweaks
+Depends: mobilesubstrate (>= 0.9.5000), preferenceloader

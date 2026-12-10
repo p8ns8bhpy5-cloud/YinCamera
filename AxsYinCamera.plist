@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Filter</key>
+	<dict>
+		<key>Bundles</key>
+		<array>
+			<string>com.apple.springboard</string>
+		</array>
+		<key>Executables</key>
+		<array>
+			<!-- 采集引擎、音量键、FigCapture 保活主逻辑都在 SpringBoard 进程
+			     （SneakyCam 已验证路线，也是 NathanLR 确定会注入的进程）。 -->
+			<string>SpringBoard</string>
+			<string>com.apple.springboard</string>
+			<!-- 后台保活双保险：若 NathanLR 开启了 daemon 注入，则在这些守护进程内
+			     也安装 FigCapture 补丁；未注入时 dylib 不会加载，自动跳过，无副作用。 -->
+			<string>mediaserverd</string>
+			<string>com.apple.Celestial</string>
+			<string>cameracaptured</string>
+			<string>replayd</string>
+		</array>
+	</dict>
+</dict>
+</plist>
