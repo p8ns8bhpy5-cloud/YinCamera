@@ -89,17 +89,30 @@ jobs:
         run: |
           set -euo pipefail
           DEB="$(ls ./packages/*.deb | head -1)"
+          # 先完整落盘再 grep：避免 `dpkg-deb -c | grep -q` 因 grep 提前关闭管道，
+          # 在 pipefail 下让 dpkg-deb 收到 SIGPIPE 而误判失败。
+          LIST="$(mktemp)"
+          trap 'rm -f "$LIST"' EXIT
+          dpkg-deb -c "$DEB" > "$LIST"
           echo "=== deb contents ==="
-          dpkg-deb -c "$DEB"
-          if ! dpkg-deb -c "$DEB" | grep -q 'var/jb/usr/lib/TweakInject/AxsYinCamera.dylib'; then
+          cat "$LIST"
+          if ! grep -q 'var/jb/usr/lib/TweakInject/AxsYinCamera.dylib' "$LIST"; then
             echo "::error::dylib 未安装到 var/jb/usr/lib/TweakInject（NathanLR+ElleKit 只扫描该目录）"
             exit 1
           fi
-          if dpkg-deb -c "$DEB" | grep -q 'MobileSubstrate/DynamicLibraries/AxsYinCamera.dylib'; then
+          if grep -q 'MobileSubstrate/DynamicLibraries/AxsYinCamera.dylib' "$LIST"; then
             echo "::error::dylib 仍残留在 MobileSubstrate/DynamicLibraries"
             exit 1
           fi
-          echo "✓ dylib/plist 位于 var/jb/usr/lib/TweakInject"
+          if ! grep -q 'var/jb/Library/PreferenceLoader/Preferences/AxsYinCameraPrefs.plist' "$LIST"; then
+            echo "::error::PreferenceLoader 入口 plist 缺失"
+            exit 1
+          fi
+          if ! grep -q 'var/jb/Library/PreferenceBundles/AxsYinCameraPrefs.bundle/AxsYinCameraRoot.plist' "$LIST"; then
+            echo "::error::设置面板 Root.plist 缺失"
+            exit 1
+          fi
+          echo "✓ dylib/plist 位于 var/jb/usr/lib/TweakInject，面板与 PreferenceLoader 入口齐全"
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
