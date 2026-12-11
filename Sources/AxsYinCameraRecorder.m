@@ -687,15 +687,11 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 //   video = 长按开始/停止录像（开始与停止共用同一组配置）
 //   front = 录像中双击切到前置摄像头
 //   back  = 录像中双击切到后置摄像头
-// 每个场景独立配置强度(0~100%)与时长(秒)。强度 >=90% 时叠加无法调参的系统强振动通道，
-// 低强度档只走可调的 CoreHaptics / UIKit / 显式模式，让“轻重长短”真实生效；
+// 每个场景独立配置强度(0~100%)与时长(秒)。强度为 0 表示该场景完全不振动；
+// 强度 >=90% 时叠加无法调参的系统强振动通道，低强度档只走可调的
+// CoreHaptics / UIKit / 显式模式，让“轻重长短”真实生效；
 // 低强度档若 CoreHaptics 失败，再用 1519 兜底，保证至少有一次反馈。
 - (void)axs_yincamera_fireHapticForEvent:(NSString *)event {
-    if (![self axs_yincamera_cfgBool:@"hapticFeedback" def:YES]) {
-        axs_yincamera_log(@"[haptic] 跳过：hapticFeedback=NO");
-        return;
-    }
-
     NSString *intensityKey;
     NSString *durationKey;
     NSInteger defaultIntensity;
@@ -724,6 +720,11 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     if (intensityPercent > 100) intensityPercent = 100;
     if (duration < 0.05) duration = 0.05;
     if (duration > 0.60) duration = 0.60;
+    // 强度拖到 0：该场景完全静默（替代已移除的全局振动开关，可按场景单独关闭）。
+    if (intensityPercent <= 0) {
+        axs_yincamera_log(@"[haptic] 场景=%@ 强度为0，跳过振动", event);
+        return;
+    }
     double intensity = (double)intensityPercent / 100.0;
     // 锐度随强度联动：轻档柔和、重档锐利（0.35~0.95）。
     double sharpness = 0.35 + 0.60 * intensity;
