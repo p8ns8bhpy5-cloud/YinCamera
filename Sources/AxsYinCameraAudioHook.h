@@ -47,3 +47,9 @@ BOOL axs_yincamera_playSystemSoundDirect(SystemSoundID sid);
 // 避免振动调用被自身拦截链影响）。v5.8.2 起主用 1519（同机 SneakyCam 真机验证有效），
 // 4095 标准振动由调用方按需补充。返回是否成功拿到原始函数指针。
 BOOL axs_yincamera_playSystemVibrationDirect(void);
+
+// v5.8.3：显式振动模式通道（私有 AudioServicesPlaySystemSoundWithVibration）。
+// 传入 VibePattern（[BOOL 是否振动, 毫秒时长, ...] 交替）与 Intensity(0~1)，
+// 直接驱动 Taptic Engine，作为“录音会话抑制普通系统振动”时的强制兜底。
+// 内部 dlsym 解析，拿不到符号时安全返回 NO，绝不影响其它通道。
+BOOL axs_yincamera_playHapticPatternDirect(NSArray<NSNumber *> *onOffMs, double intensity);

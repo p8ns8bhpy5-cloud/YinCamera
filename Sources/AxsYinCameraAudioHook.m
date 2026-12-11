@@ -46,8 +46,10 @@ static volatile int g_axs_blockedCount = 0;
 
 // 原始函数指针（dlsym RTLD_NEXT 取 AudioToolbox 真实实现，避免递归）。
 typedef void (*AxS_PlaySystemSoundFn)(SystemSoundID);
+typedef OSStatus (*AxS_PlaySystemSoundWithVibrationFn)(SystemSoundID, void *, CFDictionaryRef);
 static AxS_PlaySystemSoundFn g_axs_origPlaySystemSound = NULL;
 static AxS_PlaySystemSoundFn g_axs_origPlayAlertSound = NULL;
+static AxS_PlaySystemSoundWithVibrationFn g_axs_origPlaySystemSoundWithVibration = NULL;
 static dispatch_once_t g_axs_origOnce;
 
 static void axs_audio_ensureOrig(void) {
@@ -56,8 +58,18 @@ static void axs_audio_ensureOrig(void) {
             (AxS_PlaySystemSoundFn)dlsym(RTLD_NEXT, "AudioServicesPlaySystemSound");
         g_axs_origPlayAlertSound =
             (AxS_PlaySystemSoundFn)dlsym(RTLD_NEXT, "AudioServicesPlayAlertSound");
-        axs_yincamera_log(@"[photo] AudioServices 原函数解析: SystemSound=%p AlertSound=%p",
-                          (void *)g_axs_origPlaySystemSound, (void *)g_axs_origPlayAlertSound);
+        // 私有但长期稳定的显式振动入口；RTLD_NEXT 取不到时再用 RTLD_DEFAULT 兜底。
+        g_axs_origPlaySystemSoundWithVibration =
+            (AxS_PlaySystemSoundWithVibrationFn)dlsym(RTLD_NEXT,
+                                                       "AudioServicesPlaySystemSoundWithVibration");
+        if (!g_axs_origPlaySystemSoundWithVibration) {
+            g_axs_origPlaySystemSoundWithVibration =
+                (AxS_PlaySystemSoundWithVibrationFn)dlsym(RTLD_DEFAULT,
+                                                           "AudioServicesPlaySystemSoundWithVibration");
+        }
+        axs_yincamera_log(@"[photo] AudioServices 原函数解析: SystemSound=%p AlertSound=%p WithVibration=%p",
+                          (void *)g_axs_origPlaySystemSound, (void *)g_axs_origPlayAlertSound,
+                          (void *)g_axs_origPlaySystemSoundWithVibration);
     });
 }
 
@@ -176,4 +188,38 @@ BOOL axs_yincamera_playSystemVibrationDirect(void) {
     // v5.8.2：主用 1519（同机 SneakyCam 在 iOS17/SpringBoard 真机验证可触发振动），
     // 旧版只用 4095(kSystemSoundID_Vibrate) 在部分 SpringBoard 场景不产生物理振动。
     return axs_yincamera_playSystemSoundDirect(1519);
+}
+
+BOOL axs_yincamera_playHapticPatternDirect(NSArray<NSNumber *> *onOffMs, double intensity) {
+    // v5.8.3：显式振动模式。VibePattern 为 [BOOL 是否振动, 毫秒时长, ...] 交替序列。
+    // 该入口直接携带振动模式字典，作为录音会话抑制普通系统声音时的强制兜底通道。
+    if (!onOffMs || onOffMs.count == 0) return NO;
+    axs_audio_ensureOrig();
+    if (!g_axs_origPlaySystemSoundWithVibration) {
+        axs_yincamera_log(@"[haptic] 显式振动通道不可用（符号未解析到）");
+        return NO;
+    }
+    @try {
+        NSMutableArray *pattern = [NSMutableArray arrayWithCapacity:onOffMs.count * 2];
+        for (NSUInteger i = 0; i < onOffMs.count; i++) {
+            BOOL on = (i % 2 == 0);  // 偶数位=振动，奇数位=停顿
+            double ms = [onOffMs[i] doubleValue];
+            if (ms <= 0) ms = on ? 120.0 : 40.0;
+            [pattern addObject:@(on)];
+            [pattern addObject:@(ms)];
+        }
+        double level = intensity;
+        if (level <= 0) level = 1.0;
+        if (level > 1.0) level = 1.0;
+        NSDictionary *vibe = @{@"VibePattern": pattern,
+                               @"Intensity": @(level)};
+        OSStatus st = g_axs_origPlaySystemSoundWithVibration(
+            kSystemSoundID_Vibrate, NULL, (__bridge CFDictionaryRef)vibe);
+        axs_yincamera_log(@"[haptic] 显式振动模式已调用 status=%d 强度=%.2f 段数=%lu",
+                          (int)st, level, (unsigned long)onOffMs.count);
+        return (st == noErr);
+    } @catch (NSException *e) {
+        axs_yincamera_log(@"[haptic] 显式振动模式异常: %@", e.reason);
+        return NO;
+    }
 }

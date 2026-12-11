@@ -598,6 +598,23 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         axs_yincamera_log(@"[audio] setCategory 失败: %@", error.localizedDescription);
         return NO;
     }
+    // v5.8.3 关键修复：AVAudioSession 默认 allowHapticsAndSystemSoundsDuringRecording=NO，
+    // 一旦会话正在采集音频输入（录像），系统会抑制全部触感/系统声音——这正是 v5.8.2
+    // “日志显示振动已调用、录像中却物理不振，停止录像后又恢复”的根因。
+    // 这里在激活会话前显式打开，允许录像进行中播放触觉反馈（iOS13+，部署目标 15.0）。
+    if ([session respondsToSelector:
+            @selector(setAllowHapticsAndSystemSoundsDuringRecording:error:)]) {
+        NSError *hapticErr = nil;
+        BOOL hapticAllowed =
+            [session setAllowHapticsAndSystemSoundsDuringRecording:YES error:&hapticErr];
+        axs_yincamera_log(@"[audio] 允许录音中振动/系统声音=%@%@",
+                          hapticAllowed ? @"YES" : @"NO",
+                          hapticErr ? [NSString stringWithFormat:@" err=%@",
+                                                          hapticErr.localizedDescription]
+                                    : @"");
+    } else {
+        axs_yincamera_log(@"[audio] 当前系统不支持 allowHapticsAndSystemSoundsDuringRecording");
+    }
     [session setActive:YES error:&error];
     if (error) {
         axs_yincamera_log(@"[audio] setActive 失败: %@", error.localizedDescription);
@@ -877,14 +894,20 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
             //    绕过本 dylib 的 __interpose 重绑定。
             BOOL ok1519 = axs_yincamera_playSystemSoundDirect(1519);
 
-            // 3) 0.08s 后补一次标准振动 4095(kSystemSoundID_Vibrate)，系统会合并为一次强反馈。
+            // 3) v5.8.3 强制兜底：显式振动模式字典（直接驱动 Taptic Engine）。
+            //    即使录音会话仍抑制普通系统声音，该私有入口也尽量强制振动；
+            //    与上面的 1519 时间极近，系统会合并为一次强反馈，不会振两次。
+            BOOL okPattern = axs_yincamera_playHapticPatternDirect(@[@120.0], 1.0);
+
+            // 4) 0.08s 后补一次标准振动 4095(kSystemSoundID_Vibrate)，系统会合并为一次强反馈。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 axs_yincamera_playSystemSoundDirect(4095);
             });
 
-            axs_yincamera_log(@"[haptic] 触发 强度=重 UIKit=已派发 系统振动1519=%@",
-                             ok1519 ? @"已调用" : @"失败");
+            axs_yincamera_log(@"[haptic] 触发 强度=重 UIKit=已派发 系统振动1519=%@ 显式模式=%@",
+                             ok1519 ? @"已调用" : @"失败",
+                             okPattern ? @"已调用" : @"失败");
         } @catch (NSException *e) {
             axs_yincamera_log(@"[haptic] 主线程触觉异常: %@", e.reason);
         }
@@ -953,11 +976,11 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
             AVCaptureSession *session = self.session;
             AVCaptureDeviceInput *oldInput = self.videoInput;
 
-            // 非录像中：不切换、不写偏好，仅给反馈。避免双击改动设置面板里的默认摄像头。
+            // 非录像中：不切换、不写偏好、不振动（v5.8.3 按用户要求静默忽略）。
+            // 避免双击改动设置面板里的默认摄像头，也避免“没在录像却振一下”的多余反馈。
             if (!recording || !session || !oldInput || !self.movieOutput) {
-                axs_yincamera_log(@"[camera] 双击切换仅在录像进行中生效（录像中=%d），不修改设置里的默认摄像头",
+                axs_yincamera_log(@"[camera] 双击切换仅在录像进行中生效（录像中=%d），非录像静默忽略、不振动、不改设置",
                                   (int)recording);
-                [self axs_yincamera_fireHaptic];
                 return;
             }
 
