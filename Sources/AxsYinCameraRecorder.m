@@ -620,6 +620,19 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         axs_yincamera_log(@"[audio] setActive 失败: %@", error.localizedDescription);
         return NO;
     }
+    // 激活成功后再幂等补设一次：个别 iOS 版本要求该属性在 active 之后生效，
+    // 重复设 YES 无副作用，确保录像全程触觉通道保持打开。
+    if ([session respondsToSelector:
+            @selector(setAllowHapticsAndSystemSoundsDuringRecording:error:)]) {
+        NSError *hapticErr2 = nil;
+        BOOL hapticAllowed2 =
+            [session setAllowHapticsAndSystemSoundsDuringRecording:YES error:&hapticErr2];
+        axs_yincamera_log(@"[audio] 激活后复核允许录音中振动=%@%@",
+                          hapticAllowed2 ? @"YES" : @"NO",
+                          hapticErr2 ? [NSString stringWithFormat:@" err=%@",
+                                                          hapticErr2.localizedDescription]
+                                    : @"");
+    }
     return YES;
 }
 
