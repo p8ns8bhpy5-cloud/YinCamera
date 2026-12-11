@@ -46,7 +46,7 @@ jobs:
       - name: Bump Package Version
         id: bump
         run: |
-          VERSION="5.9.0-${{ github.run_number }}"
+          VERSION="5.10.0-${{ github.run_number }}"
           echo "Using version: $VERSION"
           sed -i '' "s/^Version: .*/Version: ${VERSION}/" control
           echo "package_version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -133,5 +133,5 @@ jobs:
         with:
           token: ${{ github.token }}
           tag_name: v${{ steps.bump.outputs.package_version }}
-          name: "隐录 v${{ steps.bump.outputs.package_version }}"
+          name: "摄隐 v${{ steps.bump.outputs.package_version }}"
           files: ./packages/*.deb

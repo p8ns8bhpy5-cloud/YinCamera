@@ -247,14 +247,14 @@ static void axs_yincamera_installNotifications(void) {
             if (isSB) {
                 @try { axs_yincamera_installVolumeHooks(); }
                 @catch (NSException *e) { axs_yincamera_log(@"[install] 音量键挂接段异常: %@", e.reason); }
-                axs_yincamera_log(@"[install] 隐录已注入 SpringBoard（录像 + 手势进程）");
+                axs_yincamera_log(@"[install] 摄隐已注入 SpringBoard（录像 + 手势进程）");
             } else if (isDaemon) {
                 @try { [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_install]; }
                 @catch (NSException *e) { axs_yincamera_log(@"[install] 守护进程 hook 段异常: %@", e.reason); }
-                axs_yincamera_log(@"[install] 隐录已注入守护进程 %@（服务端保活）",
+                axs_yincamera_log(@"[install] 摄隐已注入守护进程 %@（服务端保活）",
                                    axs_yincamera_processName());
             } else {
-                axs_yincamera_log(@"[install] 隐录注入未识别进程 %@（仅注册通知）",
+                axs_yincamera_log(@"[install] 摄隐注入未识别进程 %@（仅注册通知）",
                                   axs_yincamera_processName());
             }
         }

@@ -9,7 +9,7 @@
         <key>detail</key><string>AxsYinCameraRootListController</string>
         <key>icon</key><string>icon</string>        
         <key>isController</key><true/>
-        <key>label</key><string>隐录</string>
+        <key>label</key><string>摄隐</string>
     </dict>
 </dict>
 </plist>

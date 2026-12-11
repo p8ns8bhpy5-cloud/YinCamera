@@ -2,35 +2,12 @@
 #import "AxsYinCameraPreferences.h"
 #import "AxsYinCameraCommon.h"
 #import "AxsYinCameraTrace.h"
+#import "AxsYinCameraSliderCell.h"
 #import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
-#import <dlfcn.h>
 
-@interface AxsYinCameraRootListController ()
+@interface AxsYinCameraRootListController () <AxsYinCameraSliderCellHandler>
 @end
-
-// iOS SDK 将 system() 标记为 unavailable，且不同越狱环境 killall 位置不同，
-// 因此全部运行时解析，编译期不直接引用 system / 私有重启接口，避免编译失败。
-static void axs_yincamera_respringNow(void) {
-    typedef int (*axs_system_fn)(const char *);
-    axs_system_fn systemFn = (axs_system_fn)dlsym(RTLD_DEFAULT, "system");
-    if (systemFn) {
-        // 短路链：先找 PATH 中的 killall，再试 rootless 与系统绝对路径，
-        // 用 || 保证只在第一个可用时执行一次，避免重复 kill 到重启中的 SpringBoard。
-        int rc = systemFn("killall SpringBoard 2>/dev/null || "
-                          "/var/jb/usr/bin/killall SpringBoard 2>/dev/null || "
-                          "/usr/bin/killall SpringBoard 2>/dev/null");
-        if (rc == 0) return;
-    }
-    // 兜底：SpringBoardServices 私有重启接口（系统提供且可加载时）。
-    void *sbs = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
-                       RTLD_NOW);
-    if (sbs) {
-        typedef void (*axs_relaunch_fn)(void);
-        axs_relaunch_fn relaunch = (axs_relaunch_fn)dlsym(sbs, "SBSRelaunchSpringBoard");
-        if (relaunch) relaunch();
-    }
-}
 
 @implementation AxsYinCameraRootListController
 
@@ -184,52 +161,51 @@ static void axs_yincamera_respringNow(void) {
     }
 }
 
-#pragma mark - 通知与提示
+#pragma mark - 振动滑条（强度/时长，按场景复用同一 cell）
 
-- (void)axs_yincamera_postNotification:(NSString *)name {
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                        (__bridge CFStringRef)name, NULL, NULL, YES);
+// 滑条 cell 即将显示时挂接 handler，并从已保存配置刷新一次数值。
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if ([PSListController instancesRespondToSelector:_cmd]) {
+        [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath];
+    }
+    if ([cell isKindOfClass:[AxsYinCameraSliderCell class]]) {
+        AxsYinCameraSliderCell *sliderCell = (AxsYinCameraSliderCell *)cell;
+        sliderCell.handler = self;
+        [sliderCell axs_yincamera_reloadState];
+    }
 }
+
+- (double)axs_yincamera_sliderValueForSpecifier:(PSSpecifier *)specifier {
+    id value = [self readPreferenceValue:specifier];
+    return [value isKindOfClass:[NSNumber class]] ? [value doubleValue] : 0.0;
+}
+
+- (void)axs_yincamera_setSliderValue:(double)value specifier:(PSSpecifier *)specifier {
+    double minimum = [[specifier propertyForKey:@"min"] doubleValue];
+    double maximum = [[specifier propertyForKey:@"max"] doubleValue];
+    if (!isfinite(minimum)) minimum = 0.0;
+    if (!isfinite(maximum) || maximum <= minimum) maximum = minimum + 1.0;
+    if (!isfinite(value)) value = minimum;
+    value = fmax(minimum, fmin(maximum, value));
+
+    NSString *key = [specifier propertyForKey:@"key"];
+    // 强度按整数百分比存储；时长保留两位小数，避免脏值。
+    if ([key hasSuffix:@"Intensity"]) {
+        value = round(value);
+    } else if ([key hasSuffix:@"Duration"]) {
+        value = round(value * 100.0) / 100.0;
+    }
+    [self setPreferenceValue:@(value) specifier:specifier];
+}
+
+#pragma mark - 通知与提示
 
 - (void)axs_yincamera_showAlertTitle:(NSString *)title message:(NSString *)message {
     if (!self.isViewLoaded || !self.view.window) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
         message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-#pragma mark - 维护操作
-
-- (void)axs_yincamera_resetSettings:(id)sender {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重置全部设置"
-        message:@"将清除隐录的所有自定义配置并恢复默认值，确定继续吗？"
-        preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"重置" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        NSString *path = axs_yincamera_preferencesPath();
-        if (path.length) {
-            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-        }
-        NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:AxsYinCameraPreferencesDomain];
-        [defaults removePersistentDomainForName:AxsYinCameraPreferencesDomain];
-        [defaults synchronize];
-        [self axs_yincamera_postNotification:AxsYinCameraPreferencesChanged];
-        [self reloadSpecifiers];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)axs_yincamera_respring:(id)sender {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"注销桌面"
-        message:@"将立即注销 SpringBoard（桌面会重启），用于让插件与设置完全生效。确定继续吗？"
-        preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"注销" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            axs_yincamera_respringNow();
-        });
-    }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 

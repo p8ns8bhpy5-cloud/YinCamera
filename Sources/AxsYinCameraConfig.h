@@ -27,7 +27,14 @@
 // longPressEnabled   BOOL    启用音量键长按（默认 YES）
 // longPressDuration  double  长按触发秒数，面板文本输入，clamp 0.3~3.0（默认 1.0）
 // longVideoKey       string  长按“录像开关”绑定键：down（默认）/ up / none
-// hapticFeedback     BOOL    启停振动反馈（默认 YES，固定强振动）
+// hapticFeedback     BOOL    振动反馈总开关（默认 YES；关闭后所有场景都不振动）
+// hapticVideoIntensity  0~100 录像开关(长按开始/停止)振动强度百分比（默认 100）
+// hapticVideoDuration   0.05~0.60 录像开关振动时长秒（默认 0.18）
+// hapticFrontIntensity  0~100 录像中双击切到前置的振动强度（默认 50）
+// hapticFrontDuration   0.05~0.60 切到前置振动时长秒（默认 0.10）
+// hapticBackIntensity   0~100 录像中双击切到后置的振动强度（默认 95）
+// hapticBackDuration    0.05~0.60 切到后置振动时长秒（默认 0.25）
+// 强度 >=90% 时叠加系统强振动通道；低强度档走可调 CoreHaptics/UIKit/显式模式。
 // lockScreenRecord   BOOL    锁屏/后台持续录制（代码默认 YES，面板不暴露开关）
 //
 // 以下高级键面板不暴露，代码保留默认值：

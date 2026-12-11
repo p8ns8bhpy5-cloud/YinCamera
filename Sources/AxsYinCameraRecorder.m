@@ -28,7 +28,10 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 @property (nonatomic, strong) AVCaptureDeviceInput *videoInput;
 @property (nonatomic, strong) AVCaptureDeviceInput *audioInput;
 @property (nonatomic, strong) AVCaptureMovieFileOutput *movieOutput;
-@property (nonatomic, strong) UIImpactFeedbackGenerator *feedbackGenerator;
+// 按强度档位分别缓存 UIKit 触觉 generator（Light/Medium/Heavy），避免跨档重建。
+@property (nonatomic, strong) UIImpactFeedbackGenerator *feedbackGeneratorLight;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *feedbackGeneratorMedium;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *feedbackGeneratorHeavy;
 // v5.8.4：CoreHaptics 独立触觉引擎（绕开 AudioServices 在录音会话下的抑制）。
 @property (nonatomic, strong) CHHapticEngine *hapticEngine;
 @property (nonatomic, assign) BOOL hapticEngineReady;
@@ -607,7 +610,7 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 
 // v5.8.4：CoreHaptics 独立引擎通道。它走系统 haptic server，不经过 AudioServices
 // 的“录音抑制系统声音”策略，也不依赖 UIWindowScene，作为录像中强制振动的主力候选。
-- (BOOL)axs_yincamera_playCoreHaptic {
+- (BOOL)axs_yincamera_playCoreHapticWithIntensity:(double)intensity sharpness:(double)sharpness duration:(NSTimeInterval)duration {
     @try {
         if (!self.hapticEngine) {
             NSError *initErr = nil;
@@ -639,18 +642,18 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             }
             self.hapticEngineReady = YES;
         }
-        // 一次重型瞬态触觉：强度 1.0、锐度 0.9、时长 0.18s。
-        CHHapticEventParameter *intensity =
+        // 一次瞬态触觉：强度/锐度/时长由当前场景滑条决定（录像默认 1.0/0.9/0.18）。
+        CHHapticEventParameter *intensityParam =
             [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity
-                                                        value:1.0];
-        CHHapticEventParameter *sharpness =
+                                                        value:intensity];
+        CHHapticEventParameter *sharpnessParam =
             [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness
-                                                            value:0.9];
+                                                            value:sharpness];
         CHHapticEvent *event =
             [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
-                                          parameters:@[intensity, sharpness]
+                                          parameters:@[intensityParam, sharpnessParam]
                                         relativeTime:0.0
-                                            duration:0.18];
+                                            duration:duration];
         NSError *patErr = nil;
         CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[event]
                                                               parameters:@[]
@@ -672,7 +675,7 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             axs_yincamera_log(@"[haptic] CoreHaptics 播放失败: %@", playErr.localizedDescription);
             return NO;
         }
-        axs_yincamera_log(@"[haptic] CoreHaptics 重型瞬态已播放");
+        axs_yincamera_log(@"[haptic] CoreHaptics 瞬态已播放 强度=%.2f 锐度=%.2f 时长=%.2fs", intensity, sharpness, duration);
         return YES;
     } @catch (NSException *e) {
         axs_yincamera_log(@"[haptic] CoreHaptics 异常: %@", e.reason);
@@ -680,52 +683,125 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     }
 }
 
-- (void)axs_yincamera_fireHaptic {
+// 按场景触发振动。event 取值：
+//   video = 长按开始/停止录像（开始与停止共用同一组配置）
+//   front = 录像中双击切到前置摄像头
+//   back  = 录像中双击切到后置摄像头
+// 每个场景独立配置强度(0~100%)与时长(秒)。强度 >=90% 时叠加无法调参的系统强振动通道，
+// 低强度档只走可调的 CoreHaptics / UIKit / 显式模式，让“轻重长短”真实生效；
+// 低强度档若 CoreHaptics 失败，再用 1519 兜底，保证至少有一次反馈。
+- (void)axs_yincamera_fireHapticForEvent:(NSString *)event {
     if (![self axs_yincamera_cfgBool:@"hapticFeedback" def:YES]) {
         axs_yincamera_log(@"[haptic] 跳过：hapticFeedback=NO");
         return;
     }
-    // v5.8.2：统一在【主线程】触发全部触觉。SpringBoard 主线程持有完整的 haptic engine
-    // 与音频服务连接；旧版在后台 sessionQueue 直接调 AudioServices、且 UIKit generator
-    // 每次新建后立即 impact（预热未完成），真机表现为“日志显示已调用但没有振动”。
+
+    NSString *intensityKey;
+    NSString *durationKey;
+    NSInteger defaultIntensity;
+    double defaultDuration;
+    if ([event isEqualToString:@"front"]) {
+        intensityKey = @"hapticFrontIntensity";
+        durationKey = @"hapticFrontDuration";
+        defaultIntensity = 50;
+        defaultDuration = 0.10;
+    } else if ([event isEqualToString:@"back"]) {
+        intensityKey = @"hapticBackIntensity";
+        durationKey = @"hapticBackDuration";
+        defaultIntensity = 95;
+        defaultDuration = 0.25;
+    } else {
+        // video：长按开始/停止共用同一组振动。
+        intensityKey = @"hapticVideoIntensity";
+        durationKey = @"hapticVideoDuration";
+        defaultIntensity = 100;
+        defaultDuration = 0.18;
+    }
+
+    NSInteger intensityPercent = [self axs_yincamera_cfgInt:intensityKey def:defaultIntensity];
+    double duration = [self axs_yincamera_cfgDouble:durationKey def:defaultDuration];
+    if (intensityPercent < 0) intensityPercent = 0;
+    if (intensityPercent > 100) intensityPercent = 100;
+    if (duration < 0.05) duration = 0.05;
+    if (duration > 0.60) duration = 0.60;
+    double intensity = (double)intensityPercent / 100.0;
+    // 锐度随强度联动：轻档柔和、重档锐利（0.35~0.95）。
+    double sharpness = 0.35 + 0.60 * intensity;
+    BOOL strongChannel = (intensityPercent >= 90);
+
+    // 统一在主线程触发全部触觉（SpringBoard 主线程持有完整 haptic engine 与音频服务连接）。
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
-            // 振动前一刻强制打开录音触觉开关并读回（排除 AVCaptureSession 重置）。
             [self axs_yincamera_ensureHapticsAllowedAndReadBack];
 
-            // 2) UIKit 重型触觉：复用长期 generator（首次在主线程创建并 prepare 预热）。
-            UIImpactFeedbackGenerator *gen = self.feedbackGenerator;
-            if (!gen) {
-                gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
-                self.feedbackGenerator = gen;
+            // UIKit 触觉：按强度映射 Light/Medium/Heavy，按样式复用长期 generator 并预热。
+            UIImpactFeedbackStyle style;
+            if (intensity < 0.34) {
+                style = UIImpactFeedbackStyleLight;
+            } else if (intensity < 0.67) {
+                style = UIImpactFeedbackStyleMedium;
+            } else {
+                style = UIImpactFeedbackStyleHeavy;
+            }
+            // 按样式分别缓存 generator（不读取未在 SDK 头暴露的 style 属性），
+            // 强度跨档时切换到对应样式实例并预热。
+            UIImpactFeedbackGenerator *gen = nil;
+            switch (style) {
+                case UIImpactFeedbackStyleLight:
+                    if (!self.feedbackGeneratorLight) {
+                        self.feedbackGeneratorLight =
+                            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+                    }
+                    gen = self.feedbackGeneratorLight;
+                    break;
+                case UIImpactFeedbackStyleMedium:
+                    if (!self.feedbackGeneratorMedium) {
+                        self.feedbackGeneratorMedium =
+                            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+                    }
+                    gen = self.feedbackGeneratorMedium;
+                    break;
+                case UIImpactFeedbackStyleHeavy:
+                default:
+                    if (!self.feedbackGeneratorHeavy) {
+                        self.feedbackGeneratorHeavy =
+                            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+                    }
+                    gen = self.feedbackGeneratorHeavy;
+                    break;
             }
             [gen prepare];
             [gen impactOccurred];
 
-            // 3) CoreHaptics 独立引擎通道（v5.8.4 主力，绕开 AudioServices 录音抑制）。
-            BOOL okCore = [self axs_yincamera_playCoreHaptic];
+            // CoreHaptics 独立引擎（v5.8.4 真机验证主力通道），参数随场景滑条。
+            BOOL okCore = [self axs_yincamera_playCoreHapticWithIntensity:intensity
+                                                               sharpness:sharpness
+                                                                duration:duration];
 
-            // 4) 系统级振动 1519（同机 SneakyCam 验证 ID），直调原始实现绕过自身 interpose。
-            BOOL ok1519 = axs_yincamera_playSystemSoundDirect(1519);
+            // 显式振动模式（私有入口），强度/时长同样可调。
+            BOOL okPattern = axs_yincamera_playHapticPatternDirect(@[@(duration * 1000.0)], intensity);
 
-            // 5) 警报级通道 PlayAlertSound(1519)，优先级高于普通系统声音。
-            BOOL okAlert = axs_yincamera_playAlertSoundDirect(1519);
+            // 固定系统强振动（1519/Alert/4095 无法调参）：仅高强度档叠加，避免覆盖轻/中手感；
+            // 低强度档仅在 CoreHaptics 失败时用 1519 兜底。
+            BOOL ok1519 = NO;
+            BOOL okAlert = NO;
+            if (strongChannel) {
+                ok1519 = axs_yincamera_playSystemSoundDirect(1519);
+                okAlert = axs_yincamera_playAlertSoundDirect(1519);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    axs_yincamera_playSystemSoundDirect(4095);
+                });
+            } else if (!okCore) {
+                ok1519 = axs_yincamera_playSystemSoundDirect(1519);
+            }
 
-            // 6) 显式振动模式字典（私有入口，作为额外兜底）。
-            BOOL okPattern = axs_yincamera_playHapticPatternDirect(@[@120.0], 1.0);
-
-            // 7) 0.08s 后补一次标准振动 4095，系统会合并为一次强反馈。
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                axs_yincamera_playSystemSoundDirect(4095);
-            });
-
-            if (!okCore || !ok1519 || !okAlert || !okPattern) {
-                axs_yincamera_log(@"[haptic] 部分振动通道未就绪 CoreHaptics=%@ 1519=%@ Alert=%@ 显式模式=%@",
-                                 okCore ? @"成功" : @"失败",
-                                 ok1519 ? @"已调用" : @"失败",
-                                 okAlert ? @"已调用" : @"失败",
-                                 okPattern ? @"已调用" : @"失败");
+            if (!okCore || !okPattern || (strongChannel && (!ok1519 || !okAlert))) {
+                axs_yincamera_log(@"[haptic] 场景=%@ 强度=%ld%% 时长=%.2fs CoreHaptics=%@ 显式=%@ 强通道=%@",
+                                  event, (long)intensityPercent, duration,
+                                  okCore ? @"成功" : @"失败",
+                                  okPattern ? @"成功" : @"失败",
+                                  strongChannel ? @"已叠加" : @"未叠加");
             }
         } @catch (NSException *e) {
             axs_yincamera_log(@"[haptic] 主线程触觉异常: %@", e.reason);
@@ -812,7 +888,7 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                 [self axs_yincamera_videoDeviceForPosition:pos ultraWide:ultraWide];
             if (!newDevice) {
                 axs_yincamera_log(@"[camera] 未找到目标摄像头，切换取消");
-                [self axs_yincamera_fireHaptic];
+                [self axs_yincamera_fireHapticForEvent:@"video"];
                 return;
             }
 
@@ -821,7 +897,7 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                 [AVCaptureDeviceInput deviceInputWithDevice:newDevice error:&inputErr];
             if (!newInput || inputErr) {
                 axs_yincamera_log(@"[camera] 新视频输入创建失败: %@", inputErr.localizedDescription);
-                [self axs_yincamera_fireHaptic];
+                [self axs_yincamera_fireHapticForEvent:@"video"];
                 return;
             }
 
@@ -839,18 +915,20 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                 [self axs_yincamera_applyTorchToDevice:newDevice];
                 axs_yincamera_log(@"[camera] ✔ 热切换配置完成，当前=%@，旧分段收尾后立即续录",
                                   pos == AVCaptureDevicePositionFront ? @"前置" : @"后置");
+                // 切换成功：按实际切到的前/后摄像头触发对应振动模式（盲操作区分方向）。
+                [self axs_yincamera_fireHapticForEvent:(next == 1 ? @"front" : @"back")];
             } else {
                 // 无法加入新输入：回滚旧输入，清除待续录标志，保证会话仍可用。
                 [session addInput:oldInput];
                 [session commitConfiguration];
                 self.pendingCameraSwitch = NO;
                 axs_yincamera_log(@"[camera] 无法加入新输入，已回滚到原摄像头");
+                [self axs_yincamera_fireHapticForEvent:@"video"];
             }
-            [self axs_yincamera_fireHaptic];
         } @catch (NSException *e) {
             self.pendingCameraSwitch = NO;
             axs_yincamera_log(@"[camera] 切换异常: %@", e.reason);
-            [self axs_yincamera_fireHaptic];
+            [self axs_yincamera_fireHapticForEvent:@"video"];
         }
     });
 }
@@ -999,7 +1077,7 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
     self.axs_yincamera_isVideoRecording = YES;
     axs_yincamera_log(@"[video] 开始录制: %@", url.path);
-    [self axs_yincamera_fireHaptic];
+    [self axs_yincamera_fireHapticForEvent:@"video"];
     [self axs_yincamera_broadcastState];
 }
 
@@ -1033,7 +1111,7 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             if (!self.videoFinalizing) [self axs_yincamera_finalizeVideoSegments];
         });
     }
-    [self axs_yincamera_fireHaptic];
+    [self axs_yincamera_fireHapticForEvent:@"video"];
     [self axs_yincamera_broadcastState];
 
     // 兜底：若 delegate 因异常未回调，6 秒后强制收尾并拆除会话，避免状态卡死。

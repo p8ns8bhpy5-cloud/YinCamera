@@ -1,5 +1,5 @@
 // =============================================================================
-//  AxsYinCameraMain.xm — 隐录入口（rootless / roothide，双进程注入）
+//  AxsYinCameraMain.xm — 摄隐入口（rootless / roothide，双进程注入）
 //
 //  同一 dylib 经 AxsYinCamera.plist 的 Filter 注入两类进程：
 //    - SpringBoard：音量键手势 + AVCaptureSession 采集（延迟 8s，等桌面启动完成）；

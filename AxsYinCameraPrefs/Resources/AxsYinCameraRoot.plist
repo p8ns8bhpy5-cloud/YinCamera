@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>title</key>
-	<string>隐录</string>
+	<string>摄隐</string>
 	<key>items</key>
 	<array>
 		<dict>
@@ -18,7 +18,7 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>启用隐录</string>
+			<string>启用摄隐</string>
 			<key>key</key>
 			<string>enabled</string>
 			<key>defaults</key>
@@ -38,7 +38,163 @@
 			<key>default</key>
 			<true/>
 			<key>footerText</key>
-			<string>录像开始、停止、切换摄像头时统一使用较强振动反馈。</string>
+			<string>总开关：关闭后所有振动都不触发。开启后，可在下方按「录像开关 / 切到前置 / 切到后置」分别调节振动强度与时长。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>录像开关振动（长按开始/停止）</string>
+			<key>footerText</key>
+			<string>长按音量键开始或停止录像时触发；强度调到 90% 以上会叠加系统强振动，调低则更柔和。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>cellClass</key>
+			<string>AxsYinCameraSliderCell</string>
+			<key>label</key>
+			<string>振动强度</string>
+			<key>key</key>
+			<string>hapticVideoIntensity</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<integer>100</integer>
+			<key>min</key>
+			<real>0.0</real>
+			<key>max</key>
+			<real>100.0</real>
+			<key>step</key>
+			<real>5.0</real>
+			<key>valueKind</key>
+			<string>percent</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>cellClass</key>
+			<string>AxsYinCameraSliderCell</string>
+			<key>label</key>
+			<string>振动时长</string>
+			<key>key</key>
+			<string>hapticVideoDuration</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<real>0.18</real>
+			<key>min</key>
+			<real>0.05</real>
+			<key>max</key>
+			<real>0.6</real>
+			<key>step</key>
+			<real>0.01</real>
+			<key>valueKind</key>
+			<string>seconds</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>切到前置振动（录像中双击）</string>
+			<key>footerText</key>
+			<string>录像中双击音量键切到前置摄像头时触发，可与切到后置的手感区分。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>cellClass</key>
+			<string>AxsYinCameraSliderCell</string>
+			<key>label</key>
+			<string>振动强度</string>
+			<key>key</key>
+			<string>hapticFrontIntensity</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<integer>50</integer>
+			<key>min</key>
+			<real>0.0</real>
+			<key>max</key>
+			<real>100.0</real>
+			<key>step</key>
+			<real>5.0</real>
+			<key>valueKind</key>
+			<string>percent</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>cellClass</key>
+			<string>AxsYinCameraSliderCell</string>
+			<key>label</key>
+			<string>振动时长</string>
+			<key>key</key>
+			<string>hapticFrontDuration</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<real>0.1</real>
+			<key>min</key>
+			<real>0.05</real>
+			<key>max</key>
+			<real>0.6</real>
+			<key>step</key>
+			<real>0.01</real>
+			<key>valueKind</key>
+			<string>seconds</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>切到后置振动（录像中双击）</string>
+			<key>footerText</key>
+			<string>录像中双击音量键切到后置摄像头时触发，可与切到前置的手感区分。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>cellClass</key>
+			<string>AxsYinCameraSliderCell</string>
+			<key>label</key>
+			<string>振动强度</string>
+			<key>key</key>
+			<string>hapticBackIntensity</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<integer>95</integer>
+			<key>min</key>
+			<real>0.0</real>
+			<key>max</key>
+			<real>100.0</real>
+			<key>step</key>
+			<real>5.0</real>
+			<key>valueKind</key>
+			<string>percent</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>cellClass</key>
+			<string>AxsYinCameraSliderCell</string>
+			<key>label</key>
+			<string>振动时长</string>
+			<key>key</key>
+			<string>hapticBackDuration</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<real>0.25</real>
+			<key>min</key>
+			<real>0.05</real>
+			<key>max</key>
+			<real>0.6</real>
+			<key>step</key>
+			<real>0.01</real>
+			<key>valueKind</key>
+			<string>seconds</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -184,31 +340,9 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>维护</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>重置全部设置</string>
-			<key>action</key>
-			<string>axs_yincamera_resetSettings:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>注销桌面（让设置生效）</string>
-			<key>action</key>
-			<string>axs_yincamera_respring:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
 			<string></string>
 			<key>footerText</key>
-			<string>隐录 v5.9.0 · 长按音量键开始/停止录像（触发时长可自定义），录像中双击切换前后摄像头并带振动反馈 · 关闭「保存到系统相册」时录像存于 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>摄隐 v5.10.0 · 长按音量键开始/停止录像（触发时长可自定义），录像中双击切换前后摄像头并按方向分别振动 · 振动强度/时长可按场景调节 · 关闭「保存到系统相册」时录像存于 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
 		</dict>
 	</array>
 </dict>
