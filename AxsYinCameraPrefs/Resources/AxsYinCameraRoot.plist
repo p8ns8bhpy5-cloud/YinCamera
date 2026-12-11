@@ -125,7 +125,7 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSTextFieldSpecifier</string>
+			<string>PSEditTextCell</string>
 			<key>label</key>
 			<string>长按触发时间（秒）</string>
 			<key>key</key>
@@ -134,10 +134,16 @@
 			<string>com.axs.yincamera</string>
 			<key>default</key>
 			<string>1.0</string>
-			<key>keyboardType</key>
-			<string>numbersAndPunctuation</string>
 			<key>placeholder</key>
 			<string>例如 1.0（范围 0.3 ~ 3.0）</string>
+			<key>isDecimalPad</key>
+			<true/>
+			<key>noAutoCorrect</key>
+			<true/>
+			<key>autoCaps</key>
+			<string>None</string>
+			<key>textFieldShouldPopOnReturn</key>
+			<true/>
 			<key>footerText</key>
 			<string>直接输入秒数，例如 1 表示按住 1 秒触发；合法范围 0.3 ~ 3.0，非法输入自动回退默认 1.0。</string>
 		</dict>

@@ -71,9 +71,13 @@ static IMP axs_yincamera_lookupVolumeOrig(id self, SEL _cmd) {
 //    但原 IMP 不读取该参数，多传一个 x2 无副作用。
 // 统一三参可避免“无参 bridge 转发带参原 IMP 时丢失 modifiers”的签名不匹配崩溃。
 //
-// 事件分类（v5.6 新增长按，需要区分按下/抬起）：
-//   上键：selector 含 Increase / volumeUp / UpButton；下键：含 Decrease / volumeDown / DownButton。
-//   抬起：selector 含 PressUp / Released / ButtonUp / Up:（注意 PressDown 不含这些）。
+// v5.8.1 重要修正：本插件只 hook 两个“按下(Down)”方法，状态机为纯 down 驱动
+// （长按到点触发一次即复位，不依赖松开事件）。iOS17 实测 PressUp 系列 selector
+// 要么不存在、要么是系统内部状态机方法（如 _handleVolumeButtonUpForIncrease:、
+// volumeIncreasePressUp），v5.8 曾动态 hook 这些内部“松开”方法，导致按上键时
+// SpringBoard 崩溃注销。故这里只做 down 分发，绝不 hook/分发任何 release 方法。
+//
+// 上键：selector 含 Increase / volumeUp / UpButton；下键：含 Decrease / volumeDown / DownButton。
 static void axs_yincamera_volumeBridge(id self, SEL _cmd, id arg) {
     IMP orig = axs_yincamera_lookupVolumeOrig(self, _cmd);
     if (orig) {
@@ -86,20 +90,9 @@ static void axs_yincamera_volumeBridge(id self, SEL _cmd, id arg) {
         BOOL isUpKey = [sel containsString:@"Increase"] ||
                        [sel containsString:@"volumeUp"] ||
                        [sel containsString:@"UpButton"];
-        BOOL isRelease = [sel containsString:@"PressUp"] ||
-                         [sel containsString:@"Released"] ||
-                         [sel containsString:@"ButtonUp"] ||
-                         [sel containsString:@"UpWith"] ||
-                         [sel containsString:@"Release"] ||
-                         [sel containsString:@"Up:"];
         AxsYinCameraGestureHandler *h = [AxsYinCameraGestureHandler axs_yincamera_sharedHandler];
-        if (isRelease) {
-            if (isUpKey) [h axs_yincamera_releaseVolumeUp];
-            else [h axs_yincamera_releaseVolumeDown];
-        } else {
-            if (isUpKey) [h axs_yincamera_pressVolumeUp];
-            else [h axs_yincamera_pressVolumeDown];
-        }
+        if (isUpKey) [h axs_yincamera_pressVolumeUp];
+        else [h axs_yincamera_pressVolumeDown];
     } @catch (__unused NSException *e) {}
 }
 
@@ -133,7 +126,8 @@ static void axs_yincamera_installVolumeHooks(void) {
     NSMutableArray<NSString *> *miss = [NSMutableArray array];
 
     // 1) iOS17 新硬件 API：SBVolumeHardwareButtonActions（带 modifiers 参数）。
-    //    down 与 up 对称，up 用于长按“松开停止”（按住录像/连拍）。
+    //    v5.8.1 起只 hook 两个“按下(Down)”方法。长按到点即触发一次并复位，不依赖松开；
+    //    绝不 hook PressUp/Release 系列（iOS17 上它们是系统音量状态机内部方法，hook 会注销）。
     Class hw = NSClassFromString(@"SBVolumeHardwareButtonActions");
     if (hw) {
         if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeIncreasePressDownWithModifiers:), YES))
@@ -142,31 +136,21 @@ static void axs_yincamera_installVolumeHooks(void) {
         if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeDecreasePressDownWithModifiers:), YES))
             [hit addObject:@"SBVolumeHardwareButtonActions.volumeDecreasePressDownWithModifiers:"];
         else [miss addObject:@"SBVolumeHardwareButtonActions.volumeDecreasePressDownWithModifiers:"];
-        // 抬起事件（长按结束）。
-        if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeIncreasePressUpWithModifiers:), YES))
-            [hit addObject:@"SBVolumeHardwareButtonActions.volumeIncreasePressUpWithModifiers:"];
-        else [miss addObject:@"SBVolumeHardwareButtonActions.volumeIncreasePressUpWithModifiers:"];
-        if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeDecreasePressUpWithModifiers:), YES))
-            [hit addObject:@"SBVolumeHardwareButtonActions.volumeDecreasePressUpWithModifiers:"];
-        else [miss addObject:@"SBVolumeHardwareButtonActions.volumeDecreasePressUpWithModifiers:"];
     } else {
         [miss addObject:@"SBVolumeHardwareButtonActions(类不存在)"];
     }
 
     // 2) 旧 API：SBVolumeControl / VolumeControl 的 increase/decreaseVolumePressed（无参）。
     //    这是 SneakyCam 真机验证可用的兜底路径，iOS17 上部分机型/场景仍走这里。
-    //    同时尝试 released/up 变体，为长按提供抬起事件（不同 iOS 版本命名不同，动态探测）。
+    //    同样只取“按下(Pressed)”方法，不 hook 任何 Released/Up 变体。
     NSArray<NSString *> *oldClasses = @[@"SBVolumeControl", @"VolumeControl"];
-    NSArray<NSString *> *upSelectors = @[
+    NSArray<NSString *> *downSelectors = @[
         @"increaseVolumePressed", @"decreaseVolumePressed",
-        @"increaseVolumeReleased", @"decreaseVolumeReleased",
-        @"increaseVolumeUp", @"decreaseVolumeUp",
-        @"volumeIncreaseButtonUp", @"volumeDecreaseButtonUp",
     ];
     for (NSString *clsName in oldClasses) {
         Class cls = NSClassFromString(clsName);
         if (!cls) { [miss addObject:[NSString stringWithFormat:@"%@(类不存在)", clsName]]; continue; }
-        for (NSString *selName in upSelectors) {
+        for (NSString *selName in downSelectors) {
             SEL sel = NSSelectorFromString(selName);
             if (class_getInstanceMethod(cls, sel)) {
                 if (axs_yincamera_hookVolumeMethod(cls, sel, NO))
@@ -196,11 +180,11 @@ static void axs_yincamera_installVolumeHooks(void) {
         }];
     }
 
-    // 4) 运行时枚举音量相关类的全部实例方法：
-    //    a) 打印方法清单到日志，便于在 iOS17 真机上确认“松开”事件的真实 selector；
-    //    b) 对名字同时满足“音量方向 + 抬起语义”的方法动态 hook，尽量补上 pressUp。
-    //    纯 down 驱动的单次型手势（录像开关/切摄像头/拍照）不依赖松开，这里只为
-    //    videoHold/burst 等按住型动作提供“松开停止”。
+    // 4) 运行时枚举音量相关类的全部实例方法（只读诊断，绝不 hook）。
+    //    v5.8 曾在此动态 hook “松开”方法（_handleVolumeButtonUpForIncrease:、
+    //    volumeIncreasePressUp 等），这些是系统音量状态机的内部方法，替换其 IMP 会在
+    //    按上键时导致 SpringBoard 崩溃注销。iOS17 实测 down 方法已足够驱动全部手势，
+    //    故这里只打印方法清单，便于后续确认真实 selector，不再做任何 method_setImplementation。
     NSArray<NSString *> *dumpClasses = @[
         @"SBVolumeHardwareButtonActions", @"SBVolumeControl", @"VolumeControl",
         @"SBVolumeHardwareButton", @"SBHardwareButton", @"SBVolumeHardwareButtonController"
@@ -215,24 +199,6 @@ static void axs_yincamera_installVolumeHooks(void) {
             SEL sel = method_getName(methods[i]);
             NSString *selName = NSStringFromSelector(sel);
             [names addObject:selName];
-
-            // 动态补 hook：仅当 selector 明显是“音量键 + 抬起/释放”时。
-            BOOL volumeDir = [selName containsString:@"Volume"] ||
-                             [selName containsString:@"Increase"] ||
-                             [selName containsString:@"Decrease"] ||
-                             [selName containsString:@"volumeUp"] ||
-                             [selName containsString:@"volumeDown"];
-            BOOL releaseSemantic = [selName containsString:@"PressUp"] ||
-                                   [selName containsString:@"Released"] ||
-                                   [selName containsString:@"ButtonUp"] ||
-                                   [selName containsString:@"UpWith"] ||
-                                   [selName containsString:@"Release"];
-            if (volumeDir && releaseSemantic) {
-                if (axs_yincamera_hookVolumeMethod(cls, sel, YES)) {
-                    NSString *tag = [NSString stringWithFormat:@"%@.%@(动态松开)", clsName, selName];
-                    if (![hit containsObject:tag]) [hit addObject:tag];
-                }
-            }
         }
         free(methods);
         if (names.count) {

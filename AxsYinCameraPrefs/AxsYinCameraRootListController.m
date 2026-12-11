@@ -141,12 +141,38 @@ static void axs_yincamera_respringNow(void) {
 - (id)readPreferenceValue:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:@"key"];
     if (key.length == 0) return nil;
-    return axs_yincamera_readPreferences()[key] ?: [specifier propertyForKey:@"default"];
+    id value = axs_yincamera_readPreferences()[key] ?: [specifier propertyForKey:@"default"];
+    // 文本输入框（PSEditTextCell）要求 NSString：旧版本可能把秒数存成 NSNumber，
+    // 直接返回会让 textField 绑定异常、表现为“能看到值但无法编辑”，这里统一转成字符串。
+    if ([key isEqualToString:@"longPressDuration"]) {
+        if ([value isKindOfClass:[NSNumber class]]) {
+            return [(NSNumber *)value stringValue];
+        }
+        if ([value isKindOfClass:[NSString class]]) {
+            return value;
+        }
+        return @"1.0";
+    }
+    return value;
 }
 
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:@"key"];
     if (key.length == 0) return;
+
+    // 长按触发时间：规范化为 0.3~3.0 秒的字符串，非法输入回退 1.0，避免脏值导致手势异常。
+    if ([key isEqualToString:@"longPressDuration"]) {
+        NSString *raw = [value isKindOfClass:[NSString class]] ? (NSString *)value
+                                                               : [NSString stringWithFormat:@"%@", value];
+        NSString *trimmed = [raw stringByTrimmingCharactersInSet:
+                             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        double d = trimmed.doubleValue;
+        if (trimmed.length == 0 || d <= 0) d = 1.0;
+        if (d < 0.3) d = 0.3;
+        if (d > 3.0) d = 3.0;
+        value = [NSString stringWithFormat:@"%.2f", d];
+    }
+
     NSError *error = nil;
     if (!axs_yincamera_writePreference(key, value, &error)) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"设置未保存"

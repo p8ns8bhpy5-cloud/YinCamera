@@ -8,6 +8,7 @@
 #import <Photos/Photos.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <unistd.h>
+#import <errno.h>
 #import <objc/message.h>
 
 // 采集执行器（mediaserverd/cameracaptured）可能以 root 运行，产物文件与目录
@@ -336,6 +337,30 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
                                                    object:nil];
         // 震动器不在单例创建时构造（安装可能在 SpringBoard 启动早期触发），
         // 改为首次使用时在主线程惰性创建，避免注入阶段触碰 UIKit。
+
+        // v5.8.1：启动时清理“owner 已退出”的孤儿录像状态（注销/强杀残留），
+        // 避免新进程一直误判“对端正在录像”而无法开始/停止。后台队列执行，不阻塞注入。
+        dispatch_async(_sessionQueue, ^{
+            @try {
+                NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:AxsYinCameraStatePath];
+                if ([st[AxsYinCameraStateVideo] boolValue]) {
+                    pid_t owner = (pid_t)[st[AxsYinCameraStateVideoOwner] intValue];
+                    BOOL alive = NO;
+                    if (owner > 0) {
+                        if (kill(owner, 0) == 0) alive = YES;
+                        else if (errno == ESRCH) alive = NO;
+                        else alive = YES;
+                    }
+                    if (!alive) {
+                        NSMutableDictionary *clean = [st mutableCopy] ?: [NSMutableDictionary dictionary];
+                        clean[AxsYinCameraStateVideo] = @NO;
+                        clean[AxsYinCameraStateVideoOwner] = @(0);
+                        [clean writeToFile:AxsYinCameraStatePath atomically:YES];
+                        axs_yincamera_log(@"[video] 启动自愈：清理孤儿录像状态(owner pid=%d 已退出)", (int)owner);
+                    }
+                }
+            } @catch (__unused NSException *e) {}
+        });
     }
     return self;
 }
@@ -974,12 +999,34 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         return;
     }
     // 双进程竞争让路：对端（mediaserverd 或 SpringBoard）已在录像时本进程不重复录。
+    // v5.8.1：让路前必须确认 owner 进程仍存活。SpringBoard 被注销/强杀（postinst 用
+    // killall -9）时来不及写 video=NO，状态文件会残留 video=YES+旧 pid，导致新进程每次
+    // 都“让路”、既不能开始也不能停止（表现为长按/测试按钮都不录像，必须注销）。
     NSDictionary *existingState = [NSDictionary dictionaryWithContentsOfFile:AxsYinCameraStatePath];
-    if ([existingState[AxsYinCameraStateVideo] boolValue] &&
-        [existingState[AxsYinCameraStateVideoOwner] intValue] != (int)getpid()) {
-        axs_yincamera_log(@"[video] 对端进程(pid=%d)正在录像，本进程让路",
-            [existingState[AxsYinCameraStateVideoOwner] intValue]);
-        return;
+    pid_t myPid = getpid();
+    pid_t ownerPid = (pid_t)[existingState[AxsYinCameraStateVideoOwner] intValue];
+    if ([existingState[AxsYinCameraStateVideo] boolValue] && ownerPid != myPid) {
+        BOOL ownerAlive = NO;
+        if (ownerPid > 0) {
+            if (kill(ownerPid, 0) == 0) {
+                ownerAlive = YES;  // 进程存在且可发信号
+            } else if (errno == ESRCH) {
+                ownerAlive = NO;   // 进程不存在 → 孤儿状态
+            } else {
+                ownerAlive = YES;  // EPERM 等：保守视为存活，避免误判抢占
+            }
+        }
+        if (ownerAlive) {
+            axs_yincamera_log(@"[video] 对端进程(pid=%d)正在录像，本进程让路", (int)ownerPid);
+            return;
+        }
+        // owner 已退出：清理孤儿录像状态，本进程接管，避免死锁。
+        axs_yincamera_log(@"[video] 检测到孤儿录像状态(owner pid=%d 已退出)，清理并由本进程(pid=%d)接管",
+                          (int)ownerPid, (int)myPid);
+        NSMutableDictionary *cleanState = [existingState mutableCopy] ?: [NSMutableDictionary dictionary];
+        cleanState[AxsYinCameraStateVideo] = @NO;
+        cleanState[AxsYinCameraStateVideoOwner] = @(0);
+        [cleanState writeToFile:AxsYinCameraStatePath atomically:YES];
     }
     if (![self axs_yincamera_cfgBool:@"recordVideo" def:YES]) {
         axs_yincamera_log(@"[video] 录像功能已在设置中关闭");
