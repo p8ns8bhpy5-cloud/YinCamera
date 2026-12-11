@@ -924,7 +924,7 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
                                   initErr.localizedDescription);
                 return NO;
             }
-            engine.playsAudioOnly = NO;
+            // 不设置 playsAudioOnly（iOS16+，部署目标 15.0）；默认 NO 即播放触觉。
             __weak typeof(self) weakSelf = self;
             engine.resetHandler = ^{
                 axs_yincamera_log(@"[haptic] CoreHaptics 引擎被系统重置，将在下次振动时重建");
