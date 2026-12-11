@@ -65,12 +65,16 @@ static IMP axs_yincamera_lookupVolumeOrig(id self, SEL _cmd) {
     return NULL;
 }
 
-// 统一 bridge：无参 pressed 方法走这里（原 IMP 无参调用）。
-static void axs_yincamera_volumeBridge(id self, SEL _cmd) {
+// 统一 bridge：所有音量键 selector 都按 (self, _cmd, arg) 三参签名实现。
+//  - 带参方法（volumeIncreasePressDownWithModifiers: 等）：arg 即 modifiers，原样转发；
+//  - 无参方法（increaseVolumePressed 等）：调用方不会传 x2，arg 为寄存器残留值，
+//    但原 IMP 不读取该参数，多传一个 x2 无副作用。
+// 统一三参可避免“无参 bridge 转发带参原 IMP 时丢失 modifiers”的签名不匹配崩溃。
+static void axs_yincamera_volumeBridge(id self, SEL _cmd, id arg) {
     IMP orig = axs_yincamera_lookupVolumeOrig(self, _cmd);
     if (orig) {
         @try {
-            ((void (*)(id, SEL))orig)(self, _cmd);
+            ((void (*)(id, SEL, id))orig)(self, _cmd, arg);
         } @catch (__unused NSException *e) {}
     }
     @try {
@@ -84,26 +88,9 @@ static void axs_yincamera_volumeBridge(id self, SEL _cmd) {
     } @catch (__unused NSException *e) {}
 }
 
-// 针对“带一个对象参数”的新 API 的独立 bridge，确保原 IMP 收到正确的 modifiers。
-static void axs_yincamera_volumeBridgeWithArg(id self, SEL _cmd, id arg) {
-    IMP orig = axs_yincamera_lookupVolumeOrig(self, _cmd);
-    if (orig) {
-        @try {
-            ((void (*)(id, SEL, id))orig)(self, _cmd, arg);
-        } @catch (__unused NSException *e) {}
-    }
-    @try {
-        NSString *sel = NSStringFromSelector(_cmd);
-        if ([sel containsString:@"Increase"] || [sel containsString:@"Up"]) {
-            [[AxsYinCameraGestureHandler axs_yincamera_sharedHandler] axs_yincamera_pressVolumeUp];
-        } else {
-            [[AxsYinCameraGestureHandler axs_yincamera_sharedHandler] axs_yincamera_pressVolumeDown];
-        }
-    } @catch (__unused NSException *e) {}
-}
-
-// 在指定类上 hook 一个实例方法；withArg=YES 表示 selector 带一个对象参数。
+// 在指定类上 hook 一个实例方法（统一三参 bridge，withArg 仅用于日志/语义，不影响签名）。
 static BOOL axs_yincamera_hookVolumeMethod(Class cls, SEL sel, BOOL withArg) {
+    (void)withArg;  // 统一三参 bridge，保留参数仅为调用点语义清晰
     if (!cls || !sel) return NO;
     Method method = class_getInstanceMethod(cls, sel);
     if (!method) return NO;
@@ -111,9 +98,7 @@ static BOOL axs_yincamera_hookVolumeMethod(Class cls, SEL sel, BOOL withArg) {
     if (axs_yincamera_volumeOrigMap()[key]) return YES;  // 已 hook
     IMP orig = method_getImplementation(method);
     axs_yincamera_volumeOrigMap()[key] = [NSValue valueWithPointer:orig];
-    method_setImplementation(method, withArg
-        ? (IMP)axs_yincamera_volumeBridgeWithArg
-        : (IMP)axs_yincamera_volumeBridge);
+    method_setImplementation(method, (IMP)axs_yincamera_volumeBridge);
     return YES;
 }
 

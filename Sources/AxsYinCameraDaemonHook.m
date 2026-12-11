@@ -366,7 +366,8 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
         } else if (axs_yincamera_isSetDeviceLocked(sel)) {
             axs_yincamera_installOne(m, cls, sel, NO, (IMP)axs_yincamera_setDeviceLockedBridge);
         } else if ([selName isEqualToString:@"isEqualToString:"] &&
-                   ([name containsString:@"Client"] || [name containsString:@"Monitor"])) {
+                   ([NSStringFromClass(cls) containsString:@"Client"] ||
+                    [NSStringFromClass(cls) containsString:@"Monitor"])) {
             // 仅对 FigCapture 家族的 Client/Monitor 类做身份伪装，避免污染全局字符串比较。
             axs_yincamera_installOne(m, cls, sel, NO, (IMP)axs_yincamera_isEqualToStringBridge);
         }
@@ -395,7 +396,8 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
         } else if (axs_yincamera_isSetDeviceLocked(sel)) {
             axs_yincamera_installOne(m, cls, sel, YES, (IMP)axs_yincamera_setDeviceLockedBridge);
         } else if ([selName isEqualToString:@"isEqualToString:"] &&
-                   ([name containsString:@"Client"] || [name containsString:@"Monitor"])) {
+                   ([NSStringFromClass(cls) containsString:@"Client"] ||
+                    [NSStringFromClass(cls) containsString:@"Monitor"])) {
             axs_yincamera_installOne(m, cls, sel, YES, (IMP)axs_yincamera_isEqualToStringBridge);
         }
     }
