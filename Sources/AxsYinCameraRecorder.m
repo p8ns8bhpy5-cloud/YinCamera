@@ -614,6 +614,11 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
     self.photoOutput = nil;
     self.movieOutput = nil;
     self.photoTemporary = NO;
+    // 复位录像收尾状态，保证下一次录像从干净状态开始（finalize 各出口已自行置 NO，
+    // 这里兜底处理异常路径下可能残留的 YES，避免“收尾已在进行”挡住下次录像）。
+    self.videoFinalizing = NO;
+    self.videoSegments = nil;
+    self.currentSegmentURL = nil;
     self.tearingDown = NO;
     [self axs_yincamera_deactivateAudioSessionIfIdle];
 }
@@ -926,11 +931,17 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 
     // 兜底：若 delegate 因异常未回调，6 秒后强制收尾并拆除会话，避免状态卡死。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), self.sessionQueue, ^{
-        if (self.axs_yincamera_isVideoRecording == NO && !self.videoFinalizing &&
-            self.videoSegments.count > 0) {
+        // 正在异步合并/保存时绝不能拆会话，否则会打断导出与相册写入。
+        if (self.videoFinalizing) {
+            axs_yincamera_log(@"[video] 兜底定时器：收尾进行中，跳过拆除");
+            return;
+        }
+        if (self.axs_yincamera_isVideoRecording == NO && self.videoSegments.count > 0) {
             axs_yincamera_log(@"[video] 兜底定时器触发，强制收尾");
             [self axs_yincamera_finalizeVideoSegments];
-        } else if (self.session) {
+        } else if (self.session && self.videoSegments.count == 0) {
+            // 无任何分段（录制即失败/被系统完全打断），安全拆除，避免相机长期占用。
+            axs_yincamera_log(@"[video] 兜底定时器：无分段，安全拆除会话");
             [self axs_yincamera_teardownSession];
         }
     });
