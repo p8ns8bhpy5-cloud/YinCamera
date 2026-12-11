@@ -89,6 +89,8 @@ static void axs_yincamera_volumeBridge(id self, SEL _cmd, id arg) {
         BOOL isRelease = [sel containsString:@"PressUp"] ||
                          [sel containsString:@"Released"] ||
                          [sel containsString:@"ButtonUp"] ||
+                         [sel containsString:@"UpWith"] ||
+                         [sel containsString:@"Release"] ||
                          [sel containsString:@"Up:"];
         AxsYinCameraGestureHandler *h = [AxsYinCameraGestureHandler axs_yincamera_sharedHandler];
         if (isRelease) {
@@ -192,6 +194,52 @@ static void axs_yincamera_installVolumeHooks(void) {
                     [hit addObject:[NSString stringWithFormat:@"SpringBoard.%@", selName]];
             }
         }];
+    }
+
+    // 4) 运行时枚举音量相关类的全部实例方法：
+    //    a) 打印方法清单到日志，便于在 iOS17 真机上确认“松开”事件的真实 selector；
+    //    b) 对名字同时满足“音量方向 + 抬起语义”的方法动态 hook，尽量补上 pressUp。
+    //    纯 down 驱动的单次型手势（录像开关/切摄像头/拍照）不依赖松开，这里只为
+    //    videoHold/burst 等按住型动作提供“松开停止”。
+    NSArray<NSString *> *dumpClasses = @[
+        @"SBVolumeHardwareButtonActions", @"SBVolumeControl", @"VolumeControl",
+        @"SBVolumeHardwareButton", @"SBHardwareButton", @"SBVolumeHardwareButtonController"
+    ];
+    for (NSString *clsName in dumpClasses) {
+        Class cls = NSClassFromString(clsName);
+        if (!cls) continue;
+        unsigned int methodCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodCount);
+        NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:methodCount];
+        for (unsigned int i = 0; i < methodCount; i++) {
+            SEL sel = method_getName(methods[i]);
+            NSString *selName = NSStringFromSelector(sel);
+            [names addObject:selName];
+
+            // 动态补 hook：仅当 selector 明显是“音量键 + 抬起/释放”时。
+            BOOL volumeDir = [selName containsString:@"Volume"] ||
+                             [selName containsString:@"Increase"] ||
+                             [selName containsString:@"Decrease"] ||
+                             [selName containsString:@"volumeUp"] ||
+                             [selName containsString:@"volumeDown"];
+            BOOL releaseSemantic = [selName containsString:@"PressUp"] ||
+                                   [selName containsString:@"Released"] ||
+                                   [selName containsString:@"ButtonUp"] ||
+                                   [selName containsString:@"UpWith"] ||
+                                   [selName containsString:@"Release"];
+            if (volumeDir && releaseSemantic) {
+                if (axs_yincamera_hookVolumeMethod(cls, sel, YES)) {
+                    NSString *tag = [NSString stringWithFormat:@"%@.%@(动态松开)", clsName, selName];
+                    if (![hit containsObject:tag]) [hit addObject:tag];
+                }
+            }
+        }
+        free(methods);
+        if (names.count) {
+            NSArray<NSString *> *sorted = [names sortedArrayUsingSelector:@selector(compare:)];
+            axs_yincamera_log(@"[hook] %@ 实例方法(%lu): %@", clsName,
+                              (unsigned long)sorted.count, sorted);
+        }
     }
 
     axs_yincamera_volumeHookInstalled = YES;

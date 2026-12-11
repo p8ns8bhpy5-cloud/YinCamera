@@ -12,7 +12,7 @@
 			<key>label</key>
 			<string>基本设置</string>
 			<key>footerText</key>
-			<string>打开总开关后，拍照/录像才会响应音量键与测试按钮。</string>
+			<string>打开总开关后，音量键手势与测试按钮才会生效。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -37,104 +37,21 @@
 			<string>com.axs.yincamera</string>
 			<key>default</key>
 			<true/>
+			<key>footerText</key>
+			<string>录像开始、停止、切换摄像头时统一使用较强振动反馈。</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>振动强度</string>
-			<key>action</key>
-			<string>axs_yincamera_chooseValue:</string>
-			<key>key</key>
-			<string>hapticStyle</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>choiceKind</key>
-			<string>hapticStyle</string>
-			<key>default</key>
-			<string>medium</string>
-		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>功能开关（拍照 / 录像）</string>
-			<key>footerText</key>
-			<string>可分别控制是否允许拍照、录像；关闭后对应触发会被忽略并写入日志。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>允许拍照</string>
-			<key>key</key>
-			<string>recordPhoto</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>允许录像</string>
-			<key>key</key>
-			<string>recordVideo</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>录像同时录音</string>
-			<key>key</key>
-			<string>recordAudio</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>拍照静音（关闭快门声）</string>
-			<key>key</key>
-			<string>photoSilent</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>同时保存到系统相册</string>
-			<key>key</key>
-			<string>saveToPhotos</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<false/>
-			<key>footerText</key>
-			<string>默认关闭：照片/视频仅存于 /var/mobile/Media/Camera，避免在系统相册留下痕迹。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>摄像头与音量键</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
 			<key>label</key>
 			<string>摄像头</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>选择摄像头</string>
 			<key>action</key>
 			<string>axs_yincamera_chooseValue:</string>
 			<key>key</key>
@@ -145,6 +62,17 @@
 			<string>camera</string>
 			<key>default</key>
 			<integer>0</integer>
+			<key>footerText</key>
+			<string>选择后置或前置摄像头；录像过程中切换会立即热切换，空闲时切换会在下次录像生效。</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>音量键双击（切换摄像头）</string>
+			<key>footerText</key>
+			<string>快速双击所选音量键即可切换前后摄像头，切换时振动提示。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -157,48 +85,31 @@
 			<string>com.axs.yincamera</string>
 			<key>default</key>
 			<true/>
-			<key>footerText</key>
-			<string>只控制双击；关闭后长按录像 / 切换摄像头仍可正常使用。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>音量上键双击</string>
+			<string>双击切换摄像头（绑定按键）</string>
 			<key>action</key>
 			<string>axs_yincamera_chooseValue:</string>
 			<key>key</key>
-			<string>volumeUpAction</string>
+			<string>doubleCameraKey</string>
 			<key>defaults</key>
 			<string>com.axs.yincamera</string>
 			<key>choiceKind</key>
-			<string>doubleUp</string>
+			<string>doubleCameraKey</string>
 			<key>default</key>
-			<string>switchCamera</string>
+			<string>up</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>音量下键双击</string>
-			<key>action</key>
-			<string>axs_yincamera_chooseValue:</string>
-			<key>key</key>
-			<string>volumeDownAction</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>choiceKind</key>
-			<string>doubleDown</string>
-			<key>default</key>
-			<string>video</string>
-		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>音量键长按（录像 / 切摄像头）</string>
+			<string>音量键长按（录像开关）</string>
 			<key>footerText</key>
-			<string>按住达到设定秒数即触发；“按住录像”会在松开时停止。双击开启时，长按时间会自动不短于双击判定窗，避免误触。</string>
+			<string>按住所选音量键达到设定秒数即开始录像，再次长按即停止；开始与停止都会振动。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -234,61 +145,47 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>音量上键长按</string>
+			<string>长按录像开关（绑定按键）</string>
 			<key>action</key>
 			<string>axs_yincamera_chooseValue:</string>
 			<key>key</key>
-			<string>volumeUpLongAction</string>
+			<string>longVideoKey</string>
 			<key>defaults</key>
 			<string>com.axs.yincamera</string>
 			<key>choiceKind</key>
-			<string>longUp</string>
+			<string>longVideoKey</string>
 			<key>default</key>
-			<string>switchCamera</string>
+			<string>down</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>音量下键长按</string>
-			<key>action</key>
-			<string>axs_yincamera_chooseValue:</string>
-			<key>key</key>
-			<string>volumeDownLongAction</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>choiceKind</key>
-			<string>longDown</string>
-			<key>default</key>
-			<string>videoToggle</string>
-		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>后台与保活</string>
+			<string>保存设置</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>锁屏 / 后台持续录制</string>
+			<string>保存到系统相册</string>
 			<key>key</key>
-			<string>lockScreenRecord</string>
+			<string>saveToPhotos</string>
 			<key>defaults</key>
 			<string>com.axs.yincamera</string>
 			<key>default</key>
-			<true/>
+			<false/>
 			<key>footerText</key>
-			<string>由 mediaserverd/cameracaptured 服务端 hook 阻止锁屏/后台撤销相机；请先用下方「检测守护进程注入」确认。</string>
+			<string>打开：录像同时保存到系统相册。关闭：不写入相册，仅保存到文件夹 /var/mobile/Media/Camera（可用 Filza 查看）。</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>测试与诊断</string>
 			<key>footerText</key>
-			<string>建议先点「检测守护进程注入」确认 mediaserverd 已注入，再打开总开关与功能开关测试；测试后弹出最近日志。</string>
+			<string>建议先点「检测守护进程注入」确认 mediaserverd 已注入，再测试；测试后弹出最近日志。锁屏/后台持续录制默认开启，无需设置。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -297,14 +194,6 @@
 			<string>检测守护进程注入</string>
 			<key>action</key>
 			<string>axs_yincamera_checkDaemon:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>测试拍照</string>
-			<key>action</key>
-			<string>axs_yincamera_testPhoto:</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -330,6 +219,7 @@
 			<key>action</key>
 			<string>axs_yincamera_showLog:</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -358,7 +248,7 @@
 			<key>label</key>
 			<string></string>
 			<key>footerText</key>
-			<string>隐相机 v5.7.0 · 录像长按 / 自定义时长 / 三档振动 / 切换摄像头 · 目录 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>隐相机 v5.8.0 · 双击切摄像头 / 长按录像开关 / 自定义时长 / 强振动 · 文件夹 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
 		</dict>
 	</array>
 </dict>

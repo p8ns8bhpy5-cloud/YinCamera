@@ -822,23 +822,12 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         axs_yincamera_log(@"[haptic] 跳过：hapticFeedback=NO");
         return;
     }
-    NSString *styleName = [self axs_yincamera_cfgString:@"hapticStyle" def:@"medium"];
-    UIImpactFeedbackStyle uiStyle = UIImpactFeedbackStyleMedium;
-    NSString *styleLabel = @"中";
-    if ([styleName isEqualToString:@"light"]) {
-        uiStyle = UIImpactFeedbackStyleLight;
-        styleLabel = @"轻";
-    } else if ([styleName isEqualToString:@"heavy"]) {
-        uiStyle = UIImpactFeedbackStyleHeavy;
-        styleLabel = @"重";
-    }
-
-    // 1) UIKit 三档触觉：唯一能区分轻/中/重的公开 API，必须在主线程触发。
-    //    每次新建并强引用到属性，避免 generator 提前释放导致反馈丢失。
+    // v5.7.1：按用户要求去掉轻/中/重等级选择，统一使用“重”档，反馈更明确。
+    // 1) UIKit 重型触觉：必须在主线程触发；每次新建并强引用到属性，避免 generator 提前释放。
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             UIImpactFeedbackGenerator *gen =
-                [[UIImpactFeedbackGenerator alloc] initWithStyle:uiStyle];
+                [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
             self.feedbackGenerator = gen;
             [gen prepare];
             [gen impactOccurred];
@@ -851,16 +840,14 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
     //    直接走 AudioToolbox 原始实现，绕过本 dylib 的 __interpose 重绑定。
     BOOL directOK = axs_yincamera_playSystemVibrationDirect();
 
-    // 重档额外补一次系统振动，增强“重”的反馈感。
-    if ([styleName isEqualToString:@"heavy"]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
-                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            axs_yincamera_playSystemVibrationDirect();
-        });
-    }
+    // 3) 重档额外补一次系统振动，增强“重”的反馈感。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        axs_yincamera_playSystemVibrationDirect();
+    });
 
-    axs_yincamera_log(@"[haptic] 触发 强度=%@ UIKit=已派发 系统振动=%@",
-                     styleLabel, directOK ? @"已调用" : @"失败");
+    axs_yincamera_log(@"[haptic] 触发 强度=重 UIKit=已派发 系统振动=%@",
+                     directOK ? @"已调用" : @"失败");
 }
 
 - (void)axs_yincamera_broadcastState {
@@ -900,8 +887,15 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 }
 
 - (void)axs_yincamera_toggleVideo {
-    if (self.axs_yincamera_isVideoRecording) [self axs_yincamera_stopVideo];
-    else [self axs_yincamera_startVideo];
+    // 统一串行到 sessionQueue 后再判断录制状态，避免手势线程与采集线程跨线程读写
+    // isVideoRecording 产生竞态（快速反复长按切换时可能误判“该开还是该关”）。
+    dispatch_async(self.sessionQueue, ^{
+        if (self.axs_yincamera_isVideoRecording) {
+            [self axs_yincamera_innerStopVideo];
+        } else {
+            [self axs_yincamera_innerStartVideo];
+        }
+    });
 }
 
 // 切换前后摄像头：翻转 cameraPosition 并持久化；会话运行中则热切换 videoInput
