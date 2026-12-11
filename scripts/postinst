@@ -1,5 +1,5 @@
 #!/bin/sh
-# AxsYinCamera（隐相机）安装后脚本（v5.8.2）：
+# AxsYinCamera（隐录）安装后脚本（v5.9.0）：
 #  - SpringBoard 进程负责音量键手势与 AVCaptureSession 采集；
 #  - mediaserverd / cameracaptured / replayd 守护进程负责服务端 FigCapture 保活 hook。
 #
@@ -39,9 +39,5 @@ done
 # 注意：这里【故意不】重启 SpringBoard。
 # 桌面侧（手势 + 采集）的新 dylib 由 Sileo 安装完成后提示用户“注销”来加载，
 # 避免安装中途被强杀导致 dpkg/签名/权限收尾未完成而“注销后不生效”。
-
-# postinst 标记：供插件运行时确认 dpkg 是否执行过安装脚本。
-date "+%Y-%m-%d %H:%M:%S" > /var/mobile/Library/YinCamera.postinst 2>/dev/null
-chmod 644 /var/mobile/Library/YinCamera.postinst 2>/dev/null
 
 exit 0

@@ -116,31 +116,6 @@ static NSString *axs_yincamera_detectClientID(id self) {
     return nil;
 }
 
-static void axs_yincamera_dumpIvars(id self) {
-    @try {
-        Class cls = object_getClass(self);
-        unsigned int count = 0;
-        Ivar *ivars = class_copyIvarList(cls, &count);
-        NSMutableArray<NSString *> *parts = [NSMutableArray array];
-        for (unsigned int i = 0; i < count; i++) {
-            Ivar ivar = ivars[i];
-            const char *name = ivar_getName(ivar);
-            id value = object_getIvar(self, ivar);
-            NSString *desc = [value description];
-            if (desc.length > 100) {
-                desc = [[desc substringToIndex:100] stringByAppendingString:@"…"];
-            }
-            [parts addObject:[NSString stringWithFormat:@"%s=%@", name ?: "?", desc ?: @"nil"]];
-        }
-        free(ivars);
-        axs_yincamera_log(@"[MS-hook] 首次命中实例 %@ ivars: %@",
-                          NSStringFromClass(cls),
-                          parts.count ? [parts componentsJoinedByString:@"; "] : @"（无）");
-    } @catch (NSException *e) {
-        axs_yincamera_log(@"[MS-hook] dumpIvars 异常: %@", e.reason);
-    }
-}
-
 #pragma mark - 决策：是否吞掉这次“客户端进入后台”的状态上报
 
 static BOOL axs_yincamera_shouldSwallowStateUpdate(id self, SEL _cmd, id condition, id newValue) {
@@ -178,7 +153,6 @@ static BOOL axs_yincamera_shouldSwallowStateUpdate(id self, SEL _cmd, id conditi
                           condition ?: @"nil", newValue ?: @"nil",
                           clientID ?: @"（未识别）",
                           swallow ? @"吞掉（阻止撤销）" : @"放行（非 SpringBoard）");
-        axs_yincamera_dumpIvars(self);
     }
 
     if (swallow) g_axs_swallowCount++;
@@ -344,19 +318,13 @@ static void axs_yincamera_installOne(Method method, Class cls, SEL sel, BOOL isC
 }
 
 // 扫描单个类的实例方法 + 类方法，命中目标 selector 即挂接。
-static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relatedMethods) {
+static void axs_yincamera_hookClass(Class cls) {
     unsigned int instCount = 0;
     Method *instMethods = class_copyMethodList(cls, &instCount);
     for (unsigned int i = 0; i < instCount; i++) {
         Method m = instMethods[i];
         SEL sel = method_getName(m);
         NSString *selName = NSStringFromSelector(sel);
-        if ([selName containsString:@"State"] ||
-            [selName containsString:@"Background"] ||
-            [selName containsString:@"CameraAccess"] ||
-            [selName containsString:@"Locked"]) {
-            [relatedMethods addObject:[NSString stringWithFormat:@"-%@", selName]];
-        }
         if (axs_yincamera_isUpdateStateSelector(sel)) {
             axs_yincamera_installOne(m, cls, sel, NO, (IMP)axs_yincamera_updateStateBridge);
         } else if (axs_yincamera_isBgAccessSelector(sel)) {
@@ -381,12 +349,6 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
         Method m = classMethods[i];
         SEL sel = method_getName(m);
         NSString *selName = NSStringFromSelector(sel);
-        if ([selName containsString:@"State"] ||
-            [selName containsString:@"Background"] ||
-            [selName containsString:@"CameraAccess"] ||
-            [selName containsString:@"Locked"]) {
-            [relatedMethods addObject:[NSString stringWithFormat:@"+%@", selName]];
-        }
         if (axs_yincamera_isUpdateStateSelector(sel)) {
             axs_yincamera_installOne(m, cls, sel, YES, (IMP)axs_yincamera_updateStateBridge);
         } else if (axs_yincamera_isBgAccessSelector(sel)) {
@@ -407,8 +369,6 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
 #pragma mark - 扫描入口（幂等，可反复调用）
 
 @interface AxsYinCameraDaemonHook ()
-@property (nonatomic, strong) NSMutableArray<NSString *> *foundClasses;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSString *> *> *relatedByClass;
 @property (nonatomic, assign) BOOL installed;
 @end
 
@@ -423,10 +383,6 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
 
 - (instancetype)init {
     self = [super init];
-    if (self) {
-        _foundClasses = [NSMutableArray array];
-        _relatedByClass = [NSMutableDictionary dictionary];
-    }
     return self;
 }
 
@@ -441,8 +397,7 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
             return;
         }
 
-        NSMutableArray<NSString *> *found = [NSMutableArray array];
-        NSMutableDictionary<NSString *, NSArray<NSString *> *> *related = [NSMutableDictionary dictionary];
+        NSUInteger foundCount = 0;
 
         for (unsigned int i = 0; i < count; i++) {
             Class cls = classes[i];
@@ -452,23 +407,18 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
             // 只看 FigCapture 家族（服务端相机状态监控都在这个前缀下）。
             if (![name containsString:@"FigCapture"]) continue;
 
-            [found addObject:name];
-            NSMutableArray<NSString *> *methods = [NSMutableArray array];
-            axs_yincamera_hookClass(cls, methods);
-            if (methods.count) related[name] = [methods sortedArrayUsingSelector:@selector(compare:)];
+            foundCount++;
+            axs_yincamera_hookClass(cls);
         }
         free(classes);
 
-        self.foundClasses = found;
-        self.relatedByClass = related;
-
         axs_yincamera_log(@"[MS-hook] 扫描完成：FigCapture 类 %lu 个，已 hook 方法 %lu 个；命中 吞状态=%ld 放行=%ld 关=%ld 后台YES=%ld 锁NO=%ld 吞锁=%ld 身份伪装=%ld",
-                          (unsigned long)found.count,
+                          (unsigned long)foundCount,
                           (unsigned long)axs_yincamera_hookedMethods().count,
                           g_axs_swallowCount, g_axs_passCount, g_axs_disabledCount,
                           g_axs_bgYesCount, g_axs_lockedNoCount, g_axs_setLockedCount,
                           g_axs_identitySpoofCount);
-        if (found.count == 0) {
+        if (foundCount == 0) {
             axs_yincamera_log(@"[MS-hook] ⚠ 本进程暂未发现任何 FigCapture 类（Celestial 可能尚未加载，将重试）");
         }
     }
@@ -495,42 +445,6 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
             }
         });
     }
-}
-
-- (void)axs_yincamera_runDiagnostics {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @try {
-            axs_yincamera_log(@"========== 守护进程诊断开始 ==========");
-            axs_yincamera_log(@"[MS-diag] 进程=%@ pid=%d uid=%d euid=%d root=%d",
-                              axs_yincamera_processName(), (int)getpid(), (int)getuid(),
-                              (int)geteuid(), geteuid() == 0);
-            NSDictionary *prefs = axs_yincamera_readPreferences();
-            axs_yincamera_log(@"[MS-diag] enabled=%d recordPhoto=%d recordVideo=%d",
-                              [prefs[@"enabled"] boolValue],
-                              [prefs[@"recordPhoto"] boolValue],
-                              [prefs[@"recordVideo"] boolValue]);
-
-            [self axs_yincamera_rescan];
-
-            axs_yincamera_log(@"[MS-diag] 已发现 FigCapture 类 %lu 个：%@",
-                              (unsigned long)self.foundClasses.count,
-                              self.foundClasses.count ? [self.foundClasses componentsJoinedByString:@", "] : @"（无）");
-            for (NSString *clsName in self.relatedByClass) {
-                NSArray<NSString *> *methods = self.relatedByClass[clsName];
-                axs_yincamera_log(@"[MS-diag] %@ 相关方法: %@",
-                                  clsName, [methods componentsJoinedByString:@", "]);
-            }
-            axs_yincamera_log(@"[MS-diag] hook 命中：吞状态=%ld 放行其它客户端=%ld 总开关关放行=%ld 后台权限YES=%ld 锁NO=%ld 吞锁=%ld 身份伪装=%ld",
-                              g_axs_swallowCount, g_axs_passCount, g_axs_disabledCount,
-                              g_axs_bgYesCount, g_axs_lockedNoCount, g_axs_setLockedCount,
-                              g_axs_identitySpoofCount);
-            axs_yincamera_log(@"[MS-diag] 已 hook 方法总数=%lu",
-                              (unsigned long)axs_yincamera_hookedMethods().count);
-            axs_yincamera_log(@"========== 守护进程诊断结束 ==========");
-        } @catch (NSException *e) {
-            axs_yincamera_log(@"[MS-diag] 诊断异常: %@", e.reason);
-        }
-    });
 }
 
 @end

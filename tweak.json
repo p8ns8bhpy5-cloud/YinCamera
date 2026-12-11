@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "YinCamera",
   "id": "yincamera",
-  "display_name": "隐相机",
+  "display_name": "隐录",
   "class_prefix": "AxsYinCamera",
   "symbol_prefix": "axs_yincamera",
   "package": "com.axs.yincamera",

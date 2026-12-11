@@ -42,9 +42,6 @@ static void axs_yincamera_preferencesDidChange(CFNotificationCenterRef center, v
 
 - (void)axs_yincamera_reload {
     self.snapshot = axs_yincamera_readPreferences();
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter] postNotificationName:AxsYinCameraPreferencesChanged object:self];
-    });
 }
 
 - (id)axs_yincamera_valueForKey:(NSString *)key defaultValue:(id)defaultValue {

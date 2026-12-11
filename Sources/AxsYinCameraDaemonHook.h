@@ -13,12 +13,13 @@
 //  打断、startRunning 静默失败。撤销决策发生在 mediaserverd 服务端，因此
 //  必须把 hook 装进守护进程，而不是只装在 SpringBoard 客户端。
 //
-//  做法（原创实现，纯 runtime method_setImplementation，不链接 CydiaSubstrate）：
+//  做法（纯 runtime method_setImplementation，不链接 CydiaSubstrate）：
 //   - hook -[FigCaptureClientSessionMonitor _updateClientStateCondition:newValue:]
 //     （以及 SessionMonitorClient / ApplicationStateMonitorClient 等同族类），
 //     在总开关开启、且客户端是 SpringBoard（或无法识别客户端）时吞掉状态上报，
 //     让 mediaserverd 不知道采集端进入后台，从而不撤销相机；
 //   - hook hasBackgroundCameraAccess 强置 YES；
+//   - hook deviceLocked / setDeviceLocked: 让服务端认为设备未锁定，覆盖锁屏场景；
 //   - 私有类随 Celestial 惰性加载，故安装后按 1/3/8/15/30 秒幂等重试，
 //     并在每次收到采集通知时由 Controller 触发一次 rescan 兜底。
 // =============================================================================
@@ -32,8 +33,5 @@
 
 // 立即重新扫描/补装（采集前通知触发，兜底 Celestial 延迟加载）。幂等。
 - (void)axs_yincamera_rescan;
-
-// 守护进程侧诊断：进程身份、总开关、扫描到的 FigCapture 类、hook 命中计数。
-- (void)axs_yincamera_runDiagnostics;
 
 @end

@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>title</key>
-	<string>隐相机</string>
+	<string>隐录</string>
 	<key>items</key>
 	<array>
 		<dict>
@@ -12,13 +12,13 @@
 			<key>label</key>
 			<string>基本设置</string>
 			<key>footerText</key>
-			<string>打开总开关后，音量键手势与测试按钮才会生效。</string>
+			<string>打开总开关后，音量键手势才会生效。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>启用隐相机</string>
+			<string>启用隐录</string>
 			<key>key</key>
 			<string>enabled</string>
 			<key>defaults</key>
@@ -40,7 +40,6 @@
 			<key>footerText</key>
 			<string>录像开始、停止、切换摄像头时统一使用较强振动反馈。</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -65,14 +64,13 @@
 			<key>footerText</key>
 			<string>选择后置或前置摄像头；录像过程中切换会立即热切换，空闲时切换会在下次录像生效。</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>音量键双击（切换摄像头）</string>
 			<key>footerText</key>
-			<string>快速双击所选音量键即可切换前后摄像头，切换时振动提示。</string>
+			<string>仅在录像进行中生效：双击绑定的音量键，在当前录像里临时切换前/后摄像头，录像不中断并带振动；未录像时双击不产生动作，也不改动面板默认摄像头。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -102,7 +100,6 @@
 			<key>default</key>
 			<string>up</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -163,7 +160,6 @@
 			<key>default</key>
 			<string>down</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -184,48 +180,6 @@
 			<key>footerText</key>
 			<string>打开：录像同时保存到系统相册。关闭：不写入相册，仅保存到文件夹 /var/mobile/Media/Camera（可用 Filza 查看）。</string>
 		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>测试与诊断</string>
-			<key>footerText</key>
-			<string>建议先点「检测守护进程注入」确认 mediaserverd 已注入，再测试；测试后弹出最近日志。锁屏/后台持续录制默认开启，无需设置。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>检测守护进程注入</string>
-			<key>action</key>
-			<string>axs_yincamera_checkDaemon:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>测试录像（开始 / 停止）</string>
-			<key>action</key>
-			<string>axs_yincamera_testVideo:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>运行诊断</string>
-			<key>action</key>
-			<string>axs_yincamera_runDiagnostics:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>查看日志尾部</string>
-			<key>action</key>
-			<string>axs_yincamera_showLog:</string>
-		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -254,7 +208,7 @@
 			<key>label</key>
 			<string></string>
 			<key>footerText</key>
-			<string>隐相机 v5.8.0 · 双击切摄像头 / 长按录像开关 / 自定义时长 / 强振动 · 文件夹 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>隐录 v5.9.0 · 长按音量键开始/停止录像（触发时长可自定义），录像中双击切换前后摄像头并带振动反馈 · 关闭「保存到系统相册」时录像存于 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
 		</dict>
 	</array>
 </dict>

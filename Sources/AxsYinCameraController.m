@@ -15,7 +15,7 @@
 //
 //  SpringBoard 进程（[SB]）：
 //    - 音量键双击手势（SBVolumeHardwareButtonActions + 候选 selector）；
-//    - AVCaptureSession 采集（拍照/录像，Recorder）；
+//    - AVCaptureSession 录像采集（Recorder）；
 //    - 面板 Darwin 通知的采集执行端。
 //
 //  相机守护进程 mediaserverd / cameracaptured / replayd（[MS]/[CAP]/[RPL]）：
@@ -180,67 +180,18 @@ static void axs_yincamera_installVolumeHooks(void) {
         }];
     }
 
-    // 4) 运行时枚举音量相关类的全部实例方法（只读诊断，绝不 hook）。
-    //    v5.8 曾在此动态 hook “松开”方法（_handleVolumeButtonUpForIncrease:、
-    //    volumeIncreasePressUp 等），这些是系统音量状态机的内部方法，替换其 IMP 会在
-    //    按上键时导致 SpringBoard 崩溃注销。iOS17 实测 down 方法已足够驱动全部手势，
-    //    故这里只打印方法清单，便于后续确认真实 selector，不再做任何 method_setImplementation。
-    NSArray<NSString *> *dumpClasses = @[
-        @"SBVolumeHardwareButtonActions", @"SBVolumeControl", @"VolumeControl",
-        @"SBVolumeHardwareButton", @"SBHardwareButton", @"SBVolumeHardwareButtonController"
-    ];
-    for (NSString *clsName in dumpClasses) {
-        Class cls = NSClassFromString(clsName);
-        if (!cls) continue;
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(cls, &methodCount);
-        NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:methodCount];
-        for (unsigned int i = 0; i < methodCount; i++) {
-            SEL sel = method_getName(methods[i]);
-            NSString *selName = NSStringFromSelector(sel);
-            [names addObject:selName];
-        }
-        free(methods);
-        if (names.count) {
-            NSArray<NSString *> *sorted = [names sortedArrayUsingSelector:@selector(compare:)];
-            axs_yincamera_log(@"[hook] %@ 实例方法(%lu): %@", clsName,
-                              (unsigned long)sorted.count, sorted);
-        }
-    }
-
     axs_yincamera_volumeHookInstalled = YES;
     axs_yincamera_log(@"[hook] 音量键 hook 命中 %lu 个: %@", (unsigned long)hit.count, hit);
     if (miss.count) axs_yincamera_log(@"[hook] 音量键未命中 %lu 个: %@", (unsigned long)miss.count, miss);
 }
 
-#pragma mark - Darwin 通知：面板按钮 / 音量键 / 外部命令的跨进程通道
+#pragma mark - Darwin 通知：配置变更补装 hook / 采集前守护进程保活
 
 static void axs_yincamera_notifyObserver(CFNotificationCenterRef center, void *observer,
                                            CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *note = (__bridge NSString *)name;
     BOOL isSB = axs_yincamera_isSpringBoardProc();
     BOOL isDaemon = axs_yincamera_isDaemonProc();
-
-    // 心跳：每个收到 ping 的进程都留痕。面板据此判断守护进程是否被注入。
-    if ([note isEqualToString:AxsYinCameraNotifyPing]) {
-        axs_yincamera_log(@"[pong] 进程 %@ 在线（角色=%@ pid=%d uid=%d）",
-                          axs_yincamera_processName(),
-                          isSB ? @"SpringBoard" : (isDaemon ? @"守护进程" : @"其它"),
-                          (int)getpid(), (int)getuid());
-        return;
-    }
-
-    // 诊断：SB 跑采集链路诊断，守护进程跑服务端 hook 诊断，两边都写日志。
-    if ([note isEqualToString:AxsYinCameraNotifyDiagnose]) {
-        if (isSB) {
-            [[AxsYinCameraRecorder axs_yincamera_sharedRecorder] axs_yincamera_runDiagnostics];
-        } else if (isDaemon) {
-            [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_runDiagnostics];
-        } else {
-            axs_yincamera_log(@"[diag] 未知进程 %@ 收到诊断，忽略", axs_yincamera_processName());
-        }
-        return;
-    }
 
     // 配置变更：SB 补装音量键；守护进程的 bridge 每次直接读偏好文件，无需重装。
     if ([note isEqualToString:AxsYinCameraPreferencesChanged]) {
@@ -260,52 +211,11 @@ static void axs_yincamera_notifyObserver(CFNotificationCenterRef center, void *o
         }
         return;
     }
-
-    // 采集触发：拍照 / 录像统一只在 SpringBoard 执行（采集引擎在 SB）。
-    BOOL isPhoto = [note isEqualToString:AxsYinCameraNotifyCapturePhoto];
-    BOOL isVideo = [note isEqualToString:AxsYinCameraNotifyToggleVideo] ||
-                   [note isEqualToString:AxsYinCameraNotifyStartVideo] ||
-                   [note isEqualToString:AxsYinCameraNotifyStopVideo];
-    if (isPhoto || isVideo) {
-        // 守护进程不采集，只在采集开始前补一次服务端 hook。
-        if (isDaemon) {
-            @try { [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_rescan]; }
-            @catch (__unused NSException *e) {}
-            return;
-        }
-        if (!isSB) return;
-
-        // 直接读偏好文件最新值：面板“先原子写文件、再发通知”，收到时文件必已落盘。
-        BOOL enabled = [axs_yincamera_readPreferences()[@"enabled"] boolValue];
-        if (!enabled) {
-            axs_yincamera_log(@"[notify] 总开关关闭，忽略 %@", note);
-            return;
-        }
-        [[AxsYinCameraConfig axs_yincamera_shared] axs_yincamera_reload];
-
-        AxsYinCameraRecorder *recorder = [AxsYinCameraRecorder axs_yincamera_sharedRecorder];
-        if (isPhoto) {
-            [recorder axs_yincamera_capturePhoto];
-        } else if ([note isEqualToString:AxsYinCameraNotifyToggleVideo]) {
-            [recorder axs_yincamera_toggleVideo];
-        } else if ([note isEqualToString:AxsYinCameraNotifyStartVideo]) {
-            [recorder axs_yincamera_startVideo];
-        } else {
-            [recorder axs_yincamera_stopVideo];
-        }
-        return;
-    }
 }
 
 static void axs_yincamera_installNotifications(void) {
     CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
     NSArray<NSString *> *names = @[
-        AxsYinCameraNotifyToggleVideo,
-        AxsYinCameraNotifyStartVideo,
-        AxsYinCameraNotifyStopVideo,
-        AxsYinCameraNotifyCapturePhoto,
-        AxsYinCameraNotifyDiagnose,
-        AxsYinCameraNotifyPing,
         AxsYinCameraNotifyEnsureHook,
         AxsYinCameraPreferencesChanged,
     ];
@@ -314,7 +224,7 @@ static void axs_yincamera_installNotifications(void) {
                                         (__bridge CFStringRef)name, NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     }
-    axs_yincamera_log(@"[notify] 已注册 %lu 个触发通知", (unsigned long)names.count);
+    axs_yincamera_log(@"[notify] 已注册 %lu 个通知", (unsigned long)names.count);
 }
 
 @implementation AxsYinCameraController
@@ -337,26 +247,15 @@ static void axs_yincamera_installNotifications(void) {
             if (isSB) {
                 @try { axs_yincamera_installVolumeHooks(); }
                 @catch (NSException *e) { axs_yincamera_log(@"[install] 音量键挂接段异常: %@", e.reason); }
-                // 提前安装全局快门静音 hook（不依赖首次拍照），覆盖 iOS17 快门声播放类。
-                @try { [AxsYinCameraRecorder axs_yincamera_installShutterSilence]; }
-                @catch (NSException *e) { axs_yincamera_log(@"[install] 快门静音挂接段异常: %@", e.reason); }
-                axs_yincamera_log(@"[install] 隐相机已注入 SpringBoard（采集 + 手势进程）");
+                axs_yincamera_log(@"[install] 隐录已注入 SpringBoard（录像 + 手势进程）");
             } else if (isDaemon) {
                 @try { [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_install]; }
                 @catch (NSException *e) { axs_yincamera_log(@"[install] 守护进程 hook 段异常: %@", e.reason); }
-                axs_yincamera_log(@"[install] 隐相机已注入守护进程 %@（服务端保活）",
+                axs_yincamera_log(@"[install] 隐录已注入守护进程 %@（服务端保活）",
                                    axs_yincamera_processName());
             } else {
-                axs_yincamera_log(@"[install] 隐相机注入未识别进程 %@（仅注册通知）",
+                axs_yincamera_log(@"[install] 隐录注入未识别进程 %@（仅注册通知）",
                                   axs_yincamera_processName());
-            }
-
-            // postinst 标记：确认 dpkg 是否执行过安装脚本（重启过守护进程）。
-            NSDictionary *pm = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/YinCamera.postinst"];
-            if (pm) {
-                axs_yincamera_log(@"[install] postinst 标记存在（安装脚本执行过）");
-            } else {
-                axs_yincamera_log(@"[install] ⚠ postinst 标记不存在——若刚安装，请重启手机并重新越狱（NathanLR）后再测试");
             }
         }
     });
