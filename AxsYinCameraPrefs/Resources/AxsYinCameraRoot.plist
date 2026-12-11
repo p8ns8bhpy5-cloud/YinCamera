@@ -40,6 +40,22 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>振动强度</string>
+			<key>action</key>
+			<string>axs_yincamera_chooseValue:</string>
+			<key>key</key>
+			<string>hapticStyle</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>choiceKind</key>
+			<string>hapticStyle</string>
+			<key>default</key>
+			<string>medium</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>功能开关（拍照 / 录像）</string>
@@ -141,6 +157,8 @@
 			<string>com.axs.yincamera</string>
 			<key>default</key>
 			<true/>
+			<key>footerText</key>
+			<string>只控制双击；关闭后长按录像 / 切换摄像头仍可正常使用。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -156,7 +174,7 @@
 			<key>choiceKind</key>
 			<string>doubleUp</string>
 			<key>default</key>
-			<string>photo</string>
+			<string>switchCamera</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -178,9 +196,9 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>音量键长按（v5.6 新增）</string>
+			<string>音量键长按（录像 / 切摄像头）</string>
 			<key>footerText</key>
-			<string>长按达到 0.7 秒触发；按住录像/连拍会在松开时停止。与双击互不冲突。</string>
+			<string>按住达到设定秒数即触发；“按住录像”会在松开时停止。双击开启时，长按时间会自动不短于双击判定窗，避免误触。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -196,6 +214,24 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSTextFieldSpecifier</string>
+			<key>label</key>
+			<string>长按触发时间（秒）</string>
+			<key>key</key>
+			<string>longPressDuration</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<string>1.0</string>
+			<key>keyboardType</key>
+			<string>numbersAndPunctuation</string>
+			<key>placeholder</key>
+			<string>例如 1.0（范围 0.3 ~ 3.0）</string>
+			<key>footerText</key>
+			<string>直接输入秒数，例如 1 表示按住 1 秒触发；合法范围 0.3 ~ 3.0，非法输入自动回退默认 1.0。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
 			<string>音量上键长按</string>
@@ -208,7 +244,7 @@
 			<key>choiceKind</key>
 			<string>longUp</string>
 			<key>default</key>
-			<string>burst</string>
+			<string>switchCamera</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -224,7 +260,7 @@
 			<key>choiceKind</key>
 			<string>longDown</string>
 			<key>default</key>
-			<string>videoHold</string>
+			<string>videoToggle</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -322,7 +358,7 @@
 			<key>label</key>
 			<string></string>
 			<key>footerText</key>
-			<string>隐相机 v5.6.0 · SpringBoard采集 + mediaserverd服务端保活 · 目录 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>隐相机 v5.7.0 · 录像长按 / 自定义时长 / 三档振动 / 切换摄像头 · 目录 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
 		</dict>
 	</array>
 </dict>

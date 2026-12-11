@@ -25,10 +25,15 @@
 // photoSilent        BOOL    拍照静音，动态调用私有 setShutterSound:（默认 YES）
 // saveToPhotos       BOOL    同时写入系统相册（默认 NO，仅落盘 /var/mobile/Media/Camera）
 // cameraPosition     0/1     0 后置（默认） / 1 前置
-// useVolumeButtons   BOOL    启用音量键双击触发（默认 YES）
-// volumeUpAction     string  上键双击动作：photo（默认）/ video / none
-// volumeDownAction   string  下键双击动作：video（默认）/ photo / none
+// useVolumeButtons   BOOL    启用音量键双击（默认 YES；只控制双击，不影响长按）
+// volumeUpAction     string  上键双击动作：switchCamera（默认）/ photo / video / none
+// volumeDownAction   string  下键双击动作：video（默认）/ photo / switchCamera / none
+// longPressEnabled   BOOL    启用音量键长按（默认 YES）
+// longPressDuration  double  长按触发秒数，面板文本输入，clamp 0.3~3.0（默认 1.0）
+// volumeUpLongAction string  上键长按：switchCamera（默认）/ none / photo / videoToggle / videoHold / burst
+// volumeDownLongAction string 下键长按：videoToggle（默认）/ videoHold / photo / burst / switchCamera / none
 // hapticFeedback     BOOL    启停震动反馈（默认 YES）
+// hapticStyle         string  振动强度：light / medium（默认）/ heavy
 // lockScreenRecord   BOOL    锁屏/后台持续录制（默认 YES，拦截 stopRunning）
 //
 // 以下为高级键，面板暂不暴露，代码保留默认值：

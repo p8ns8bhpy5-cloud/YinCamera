@@ -150,3 +150,24 @@ void axs_yincamera_playVibration(void) {
         });
     } @catch (__unused NSException *e) {}
 }
+
+BOOL axs_yincamera_playSystemVibrationDirect(void) {
+    // 确保拿到 AudioToolbox 真实实现（RTLD_NEXT 在 interpose 上下文由 dyld 特殊处理，
+    // 返回被重绑定符号的原始实现）。
+    axs_audio_ensureOrig();
+    if (g_axs_origPlaySystemSound) {
+        @try {
+            g_axs_origPlaySystemSound(4095);  // kSystemSoundID_Vibrate
+            return YES;
+        } @catch (__unused NSException *e) {
+            return NO;
+        }
+    }
+    // 兜底：直接走动态绑定（若 __interpose 未生效，这就是真实函数）。
+    @try {
+        AudioServicesPlaySystemSound(4095);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}

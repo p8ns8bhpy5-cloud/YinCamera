@@ -66,6 +66,16 @@ static void axs_yincamera_preferencesDidChange(CFNotificationCenterRef center, v
 - (double)axs_yincamera_doubleForKey:(NSString *)key defaultValue:(double)defaultValue {
     id value = [self axs_yincamera_valueForKey:key defaultValue:nil];
     if ([value isKindOfClass:[NSNumber class]]) return [value doubleValue];
+    // 面板文本输入框（PSTextFieldSpecifier）写入的是 NSString，需兼容解析。
+    if ([value isKindOfClass:[NSString class]]) {
+        NSString *s = [(NSString *)value stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (s.length == 0) return defaultValue;
+        double d = [s doubleValue];
+        // 非法输入（如纯字母）doubleValue 返回 0，此时回退默认值，避免长按时间被置 0。
+        if (d <= 0) return defaultValue;
+        return d;
+    }
     return defaultValue;
 }
 

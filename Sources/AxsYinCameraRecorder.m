@@ -818,20 +818,49 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 #pragma mark - 反馈 / 状态广播
 
 - (void)axs_yincamera_fireHaptic {
-    if (![self axs_yincamera_cfgBool:@"hapticFeedback" def:YES]) return;
-    // v5.6：SpringBoard 进程没有前台 key window，UIImpactFeedbackGenerator 常不振动。
-    // 主方案改用系统级 AudioServices 振动（不依赖 UIWindow，SB 可靠）；
-    // UIKit 触觉生成器作为辅助（在有 window 的场景，如面板/前台 App 内仍有效）。
-    axs_yincamera_playVibration();
+    if (![self axs_yincamera_cfgBool:@"hapticFeedback" def:YES]) {
+        axs_yincamera_log(@"[haptic] 跳过：hapticFeedback=NO");
+        return;
+    }
+    NSString *styleName = [self axs_yincamera_cfgString:@"hapticStyle" def:@"medium"];
+    UIImpactFeedbackStyle uiStyle = UIImpactFeedbackStyleMedium;
+    NSString *styleLabel = @"中";
+    if ([styleName isEqualToString:@"light"]) {
+        uiStyle = UIImpactFeedbackStyleLight;
+        styleLabel = @"轻";
+    } else if ([styleName isEqualToString:@"heavy"]) {
+        uiStyle = UIImpactFeedbackStyleHeavy;
+        styleLabel = @"重";
+    }
+
+    // 1) UIKit 三档触觉：唯一能区分轻/中/重的公开 API，必须在主线程触发。
+    //    每次新建并强引用到属性，避免 generator 提前释放导致反馈丢失。
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
-            if (!self.feedbackGenerator) {
-                self.feedbackGenerator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-            }
-            [self.feedbackGenerator prepare];
-            [self.feedbackGenerator impactOccurred];
-        } @catch (__unused NSException *e) {}
+            UIImpactFeedbackGenerator *gen =
+                [[UIImpactFeedbackGenerator alloc] initWithStyle:uiStyle];
+            self.feedbackGenerator = gen;
+            [gen prepare];
+            [gen impactOccurred];
+        } @catch (NSException *e) {
+            axs_yincamera_log(@"[haptic] UIKit 触觉异常: %@", e.reason);
+        }
     });
+
+    // 2) 系统级振动兜底：不依赖 UIWindow，SpringBoard 进程可靠；
+    //    直接走 AudioToolbox 原始实现，绕过本 dylib 的 __interpose 重绑定。
+    BOOL directOK = axs_yincamera_playSystemVibrationDirect();
+
+    // 重档额外补一次系统振动，增强“重”的反馈感。
+    if ([styleName isEqualToString:@"heavy"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            axs_yincamera_playSystemVibrationDirect();
+        });
+    }
+
+    axs_yincamera_log(@"[haptic] 触发 强度=%@ UIKit=已派发 系统振动=%@",
+                     styleLabel, directOK ? @"已调用" : @"失败");
 }
 
 - (void)axs_yincamera_broadcastState {
@@ -873,6 +902,76 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 - (void)axs_yincamera_toggleVideo {
     if (self.axs_yincamera_isVideoRecording) [self axs_yincamera_stopVideo];
     else [self axs_yincamera_startVideo];
+}
+
+// 切换前后摄像头：翻转 cameraPosition 并持久化；会话运行中则热切换 videoInput
+// （beginConfiguration/removeInput/addInput/commitConfiguration），录像中也可切换。
+- (void)axs_yincamera_switchCamera {
+    dispatch_async(self.sessionQueue, ^{
+        @try {
+            NSInteger cur = [self axs_yincamera_cfgInt:@"cameraPosition" def:0];
+            NSInteger next = (cur == 1) ? 0 : 1;
+            // 持久化到偏好（writePreference 内部原子写 + 镜像 NSUserDefaults + 广播变更）。
+            NSError *writeErr = nil;
+            if (!axs_yincamera_writePreference(@"cameraPosition", @(next), &writeErr)) {
+                axs_yincamera_log(@"[camera] 切换后写偏好失败: %@", writeErr.localizedDescription);
+            }
+            AVCaptureDevicePosition pos = (next == 1) ? AVCaptureDevicePositionFront
+                                                      : AVCaptureDevicePositionBack;
+            BOOL ultraWide = [self axs_yincamera_cfgBool:@"ultraWide" def:NO];
+            axs_yincamera_log(@"[camera] 切换摄像头 → %@（%ld→%ld，录像中=%d）",
+                              pos == AVCaptureDevicePositionFront ? @"前置" : @"后置",
+                              (long)cur, (long)next,
+                              (int)self.axs_yincamera_isVideoRecording);
+
+            AVCaptureSession *session = self.session;
+            AVCaptureDeviceInput *oldInput = self.videoInput;
+            if (!session || !oldInput) {
+                // 会话尚未搭建（空闲）：仅记住新位置，下次启动录像/拍照时按新位置搭建。
+                axs_yincamera_log(@"[camera] 当前无活动会话，已记住新位置，下次启动生效");
+                [self axs_yincamera_fireHaptic];
+                return;
+            }
+
+            AVCaptureDevice *newDevice =
+                [self axs_yincamera_videoDeviceForPosition:pos ultraWide:ultraWide];
+            if (!newDevice) {
+                axs_yincamera_log(@"[camera] 未找到目标摄像头，切换取消");
+                [self axs_yincamera_fireHaptic];
+                return;
+            }
+
+            NSError *inputErr = nil;
+            AVCaptureDeviceInput *newInput =
+                [AVCaptureDeviceInput deviceInputWithDevice:newDevice error:&inputErr];
+            if (!newInput || inputErr) {
+                axs_yincamera_log(@"[camera] 新视频输入创建失败: %@", inputErr.localizedDescription);
+                [self axs_yincamera_fireHaptic];
+                return;
+            }
+
+            [session beginConfiguration];
+            [session removeInput:oldInput];
+            if ([session canAddInput:newInput]) {
+                [session addInput:newInput];
+                self.videoInput = newInput;
+                [session commitConfiguration];
+                [self axs_yincamera_applyFrameRateToDevice:newDevice];
+                [self axs_yincamera_applyTorchToDevice:newDevice];
+                axs_yincamera_log(@"[camera] ✔ 热切换成功，当前=%@",
+                                  pos == AVCaptureDevicePositionFront ? @"前置" : @"后置");
+            } else {
+                // 无法加入新输入：回滚旧输入，保证会话仍可用。
+                [session addInput:oldInput];
+                [session commitConfiguration];
+                axs_yincamera_log(@"[camera] 无法加入新输入，已回滚到原摄像头");
+            }
+            [self axs_yincamera_fireHaptic];
+        } @catch (NSException *e) {
+            axs_yincamera_log(@"[camera] 切换异常: %@", e.reason);
+            [self axs_yincamera_fireHaptic];
+        }
+    });
 }
 
 - (void)axs_yincamera_innerStartVideo {

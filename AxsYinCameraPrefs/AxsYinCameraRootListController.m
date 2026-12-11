@@ -51,16 +51,23 @@ static void axs_yincamera_respringNow(void) {
         return @[@[@"后置摄像头", @0], @[@"前置摄像头", @1]];
     }
     if ([kind isEqualToString:@"doubleUp"] || [kind isEqualToString:@"doubleDown"]) {
-        return @[@[@"拍照", @"photo"],
+        return @[@[@"切换摄像头", @"switchCamera"],
                  @[@"录像开关", @"video"],
+                 @[@"拍照", @"photo"],
                  @[@"无动作", @"none"]];
     }
     if ([kind isEqualToString:@"longUp"] || [kind isEqualToString:@"longDown"]) {
         return @[@[@"无动作", @"none"],
-                 @[@"单次拍照", @"photo"],
-                 @[@"录像开关", @"videoToggle"],
+                 @[@"切换摄像头", @"switchCamera"],
+                 @[@"录像开关（长按切换）", @"videoToggle"],
                  @[@"按住录像（松开停止）", @"videoHold"],
+                 @[@"单次拍照", @"photo"],
                  @[@"按住连拍（松开停止）", @"burst"]];
+    }
+    if ([kind isEqualToString:@"hapticStyle"]) {
+        return @[@[@"轻", @"light"],
+                 @[@"中", @"medium"],
+                 @[@"重", @"heavy"]];
     }
     return @[];
 }

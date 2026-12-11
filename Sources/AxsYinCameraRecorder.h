@@ -27,6 +27,9 @@
 - (void)axs_yincamera_stopVideo;
 - (void)axs_yincamera_toggleVideo;
 
+// 切换前后摄像头（会话运行中热切换，录像中也可用），并持久化 cameraPosition。
+- (void)axs_yincamera_switchCamera;
+
 // 拍照（瞬时；录像中复用当前 session）
 - (void)axs_yincamera_capturePhoto;
 

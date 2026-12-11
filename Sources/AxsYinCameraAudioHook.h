@@ -38,3 +38,7 @@ BOOL axs_yincamera_audioHookIsActive(void);
 // 优先 AudioServicesPlaySystemSound(kSystemSoundID_Vibrate=4095)，
 // 失败/无效时回退历史振动 ID 1352。
 void axs_yincamera_playVibration(void);
+
+// 直接调用 AudioToolbox 真实实现播放系统振动（绕过本 dylib 的 __interpose 重绑定，
+// 避免振动调用被自身拦截链影响）。返回是否成功拿到原始函数指针。
+BOOL axs_yincamera_playSystemVibrationDirect(void);
