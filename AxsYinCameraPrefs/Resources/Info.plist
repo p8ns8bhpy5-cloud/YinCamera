@@ -6,8 +6,8 @@
     <key>CFBundleIdentifier</key><string>com.axs.yincamera.preferences</string>
     <key>CFBundleName</key><string>摄隐</string>
     <key>CFBundlePackageType</key><string>BNDL</string>
-    <key>CFBundleShortVersionString</key><string>5.10.1</string>
-    <key>CFBundleVersion</key><string>5.10.1</string>
+    <key>CFBundleShortVersionString</key><string>5.10.2</string>
+    <key>CFBundleVersion</key><string>5.10.2</string>
     <key>NSPrincipalClass</key><string>AxsYinCameraRootListController</string>
 </dict>
 </plist>

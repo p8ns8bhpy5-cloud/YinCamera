@@ -304,7 +304,7 @@
 			<key>label</key>
 			<string></string>
 			<key>footerText</key>
-			<string>摄隐 v5.10.1 · 长按音量键开始/停止录像（触发时长可自定义），录像中双击切换前后摄像头并按方向分别振动 · 振动强度/时长可按场景调节 · 关闭「保存到系统相册」时录像存于 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>摄隐 v5.10.2 · 长按音量键开始/停止录像（触发时长可自定义），录像中双击切换前后摄像头并按方向分别振动 · 振动强度/时长可按场景调节 · 关闭「保存到系统相册」时录像存于 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
 		</dict>
 	</array>
 </dict>
