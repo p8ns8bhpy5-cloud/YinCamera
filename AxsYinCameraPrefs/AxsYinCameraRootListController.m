@@ -38,8 +38,102 @@ static void axs_yincamera_respringNow(void) {
     if (!_specifiers) {
         _specifiers = [[self loadSpecifiersFromPlistName:@"AxsYinCameraRoot"
                                                   target:self] mutableCopy];
+        [self axs_yincamera_refreshChoiceTitles];
     }
     return _specifiers;
+}
+
+#pragma mark - 选择类设置（actionSheet，替代会闪退的 PSLinkListCell 子列表）
+
+// 各 choiceKind 的可选项：@[ @[显示名, 存储值], ... ]。
+- (NSArray<NSArray *> *)axs_yincamera_choicesForKind:(NSString *)kind {
+    if ([kind isEqualToString:@"camera"]) {
+        return @[@[@"后置摄像头", @0], @[@"前置摄像头", @1]];
+    }
+    if ([kind isEqualToString:@"doubleUp"] || [kind isEqualToString:@"doubleDown"]) {
+        return @[@[@"拍照", @"photo"],
+                 @[@"录像开关", @"video"],
+                 @[@"无动作", @"none"]];
+    }
+    if ([kind isEqualToString:@"longUp"] || [kind isEqualToString:@"longDown"]) {
+        return @[@[@"无动作", @"none"],
+                 @[@"单次拍照", @"photo"],
+                 @[@"录像开关", @"videoToggle"],
+                 @[@"按住录像（松开停止）", @"videoHold"],
+                 @[@"按住连拍（松开停止）", @"burst"]];
+    }
+    return @[];
+}
+
+- (NSString *)axs_yincamera_displayNameForKind:(NSString *)kind value:(id)value {
+    for (NSArray *pair in [self axs_yincamera_choicesForKind:kind]) {
+        id stored = pair[1];
+        if ([stored isKindOfClass:[NSNumber class]] && [value isKindOfClass:[NSNumber class]]) {
+            if ([stored intValue] == [value intValue]) return pair[0];
+        } else if ([stored isEqual:value]) {
+            return pair[0];
+        }
+    }
+    return [NSString stringWithFormat:@"%@", value];
+}
+
+// 遍历 specifiers，把选择按钮的标题更新为“标签：当前值”。
+- (void)axs_yincamera_refreshChoiceTitles {
+    NSDictionary *prefs = axs_yincamera_readPreferences();
+    for (PSSpecifier *spec in _specifiers) {
+        NSString *kind = [spec propertyForKey:@"choiceKind"];
+        if (kind.length == 0) continue;
+        NSString *key = [spec propertyForKey:@"key"];
+        id value = prefs[key] ?: [spec propertyForKey:@"default"];
+        NSString *display = [self axs_yincamera_displayNameForKind:kind value:value];
+        NSString *base = [spec propertyForKey:@"label"] ?: spec.name ?: @"";
+        // 去掉旧的“：xxx”后缀，避免重复追加。
+        NSRange colon = [base rangeOfString:@"："];
+        if (colon.location != NSNotFound) base = [base substringToIndex:colon.location];
+        [spec setName:[NSString stringWithFormat:@"%@：%@", base, display]];
+    }
+}
+
+// 点击选择按钮：弹出 actionSheet，选择后写偏好并刷新标题。
+- (void)axs_yincamera_chooseValue:(PSSpecifier *)spec {
+    NSString *kind = [spec propertyForKey:@"choiceKind"];
+    NSString *key = [spec propertyForKey:@"key"];
+    NSArray<NSArray *> *choices = [self axs_yincamera_choicesForKind:kind];
+    if (kind.length == 0 || key.length == 0 || choices.count == 0) return;
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:spec.name
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    // iPad 适配：actionSheet 需要 popover 锚点，否则崩溃。
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.view;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds),
+                                                                   CGRectGetMidY(self.view.bounds), 1, 1);
+        sheet.popoverPresentationController.permittedArrowDirections = 0;
+    }
+    for (NSArray *pair in choices) {
+        NSString *title = pair[0];
+        id stored = pair[1];
+        UIAlertAction *action = [UIAlertAction actionWithTitle:title
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(UIAlertAction *a) {
+            NSError *error = nil;
+            if (!axs_yincamera_writePreference(key, stored, &error)) {
+                [self axs_yincamera_showAlertTitle:@"设置未保存"
+                                            message:error.localizedDescription ?: @"请检查配置文件路径和写入权限。"];
+                return;
+            }
+            [self axs_yincamera_refreshChoiceTitles];
+            [self reloadSpecifiers];
+            // 通知 SpringBoard 立即重载配置（音量键动作/摄像头等）。
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                (__bridge CFStringRef)AxsYinCameraPreferencesChanged,
+                                                NULL, NULL, YES);
+        }];
+        [sheet addAction:action];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 #pragma mark - 偏好读写（面板是唯一写入方，原子写 plist 并广播变更）

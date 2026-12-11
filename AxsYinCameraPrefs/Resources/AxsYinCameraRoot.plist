@@ -6,7 +6,6 @@
 	<string>隐相机</string>
 	<key>items</key>
 	<array>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -39,12 +38,11 @@
 			<key>default</key>
 			<true/>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>功能开关（第一步：拍照 / 录像）</string>
+			<string>功能开关（拍照 / 录像）</string>
 			<key>footerText</key>
 			<string>可分别控制是否允许拍照、录像；关闭后对应触发会被忽略并写入日志。</string>
 		</dict>
@@ -110,7 +108,6 @@
 			<key>footerText</key>
 			<string>默认关闭：照片/视频仅存于 /var/mobile/Media/Camera，避免在系统相册留下痕迹。</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -119,32 +116,19 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSLinkListCell</string>
+			<string>PSButtonCell</string>
 			<key>label</key>
 			<string>摄像头</string>
+			<key>action</key>
+			<string>axs_yincamera_chooseValue:</string>
 			<key>key</key>
 			<string>cameraPosition</string>
 			<key>defaults</key>
 			<string>com.axs.yincamera</string>
+			<key>choiceKind</key>
+			<string>camera</string>
 			<key>default</key>
 			<integer>0</integer>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>items</key>
-			<array>
-				<dict>
-					<key>title</key>
-					<string>后置</string>
-					<key>value</key>
-					<integer>0</integer>
-				</dict>
-				<dict>
-					<key>title</key>
-					<string>前置</string>
-					<key>value</key>
-					<integer>1</integer>
-				</dict>
-			</array>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -160,73 +144,93 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSLinkListCell</string>
+			<string>PSButtonCell</string>
 			<key>label</key>
 			<string>音量上键双击</string>
+			<key>action</key>
+			<string>axs_yincamera_chooseValue:</string>
 			<key>key</key>
 			<string>volumeUpAction</string>
 			<key>defaults</key>
 			<string>com.axs.yincamera</string>
+			<key>choiceKind</key>
+			<string>doubleUp</string>
 			<key>default</key>
 			<string>photo</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>items</key>
-			<array>
-				<dict>
-					<key>title</key>
-					<string>拍照</string>
-					<key>value</key>
-					<string>photo</string>
-				</dict>
-				<dict>
-					<key>title</key>
-					<string>录像开关</string>
-					<key>value</key>
-					<string>video</string>
-				</dict>
-				<dict>
-					<key>title</key>
-					<string>无动作</string>
-					<key>value</key>
-					<string>none</string>
-				</dict>
-			</array>
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSLinkListCell</string>
+			<string>PSButtonCell</string>
 			<key>label</key>
 			<string>音量下键双击</string>
+			<key>action</key>
+			<string>axs_yincamera_chooseValue:</string>
 			<key>key</key>
 			<string>volumeDownAction</string>
 			<key>defaults</key>
 			<string>com.axs.yincamera</string>
+			<key>choiceKind</key>
+			<string>doubleDown</string>
 			<key>default</key>
 			<string>video</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>items</key>
-			<array>
-				<dict>
-					<key>title</key>
-					<string>拍照</string>
-					<key>value</key>
-					<string>photo</string>
-				</dict>
-				<dict>
-					<key>title</key>
-					<string>录像开关</string>
-					<key>value</key>
-					<string>video</string>
-				</dict>
-				<dict>
-					<key>title</key>
-					<string>无动作</string>
-					<key>value</key>
-					<string>none</string>
-				</dict>
-			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>音量键长按（v5.6 新增）</string>
+			<key>footerText</key>
+			<string>长按达到 0.7 秒触发；按住录像/连拍会在松开时停止。与双击互不冲突。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>启用音量键长按</string>
+			<key>key</key>
+			<string>longPressEnabled</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>音量上键长按</string>
+			<key>action</key>
+			<string>axs_yincamera_chooseValue:</string>
+			<key>key</key>
+			<string>volumeUpLongAction</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>choiceKind</key>
+			<string>longUp</string>
+			<key>default</key>
+			<string>burst</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>音量下键长按</string>
+			<key>action</key>
+			<string>axs_yincamera_chooseValue:</string>
+			<key>key</key>
+			<string>volumeDownLongAction</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>choiceKind</key>
+			<string>longDown</string>
+			<key>default</key>
+			<string>videoHold</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>后台与保活</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -240,9 +244,8 @@
 			<key>default</key>
 			<true/>
 			<key>footerText</key>
-			<string>v5.3 由 mediaserverd/cameracaptured 服务端 hook 阻止锁屏/后台撤销相机；请先用下方「检测守护进程注入」确认守护进程已注入。</string>
+			<string>由 mediaserverd/cameracaptured 服务端 hook 阻止锁屏/后台撤销相机；请先用下方「检测守护进程注入」确认。</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -291,7 +294,6 @@
 			<key>action</key>
 			<string>axs_yincamera_showLog:</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -314,14 +316,14 @@
 			<key>action</key>
 			<string>axs_yincamera_respring:</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
+			<key>label</key>
+			<string></string>
 			<key>footerText</key>
-			<string>隐相机 v5.3.0 · SpringBoard采集 + mediaserverd服务端保活 · 目录 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>隐相机 v5.6.0 · SpringBoard采集 + mediaserverd服务端保活 · 目录 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
 		</dict>
-
 	</array>
 </dict>
 </plist>

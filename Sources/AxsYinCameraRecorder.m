@@ -1,10 +1,12 @@
 #import "AxsYinCameraRecorder.h"
 #import "AxsYinCameraConfig.h"
 #import "AxsYinCameraPreferences.h"
+#import "AxsYinCameraAudioHook.h"
 #import "AxsYinCameraTrace.h"
 #import "AxsYinCameraCommon.h"
 #import <UIKit/UIKit.h>
 #import <Photos/Photos.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <unistd.h>
 #import <objc/message.h>
 
@@ -195,29 +197,77 @@ static void axs_yincamera_installShutterHooks(void) {
     }
 }
 
-// 拍照前主动调用一次（双保险）：若系统提供开关则立即置 NO。
+// 拍照前主动调用一次（多层兜底）：
+//  1) 打开 AudioServices 底层拦截开关（DYLD_INTERPOSE，最关键，覆盖 iOS17 无 OC 开关的情况）；
+//  2) 确保 OC hook 已装；
+//  3) 对 AVCaptureDevice / AVCapturePhotoOutput 及运行时所有响应 setShutterSound: 的类主动置 NO。
 static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabled) {
+    // 无论 enabled 与否，都先同步底层拦截开关（enabled 来自 photoSilent 偏好）。
+    axs_yincamera_audioHookSetSilentEnabled(enabled);
     if (!enabled) return;
-    // 先确保全局 hook 已装（覆盖系统后续任何设置）。
+    // 先确保全局 OC hook 已装（覆盖系统后续任何设置）。
     axs_yincamera_installShutterHooks();
     @try {
-        Class cls = [AVCaptureDevice class];
         NSArray<NSString *> *classSels = @[@"setShutterSound:", @"_setShutterSound:"];
-        for (NSString *selName in classSels) {
-            SEL sel = NSSelectorFromString(selName);
-            if ([cls respondsToSelector:sel]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(cls, sel, NO);
-                axs_yincamera_log(@"[photo] 主动调用类方法 %@ 关闭快门声", selName);
-            }
-        }
-        if (device) {
+        NSMutableArray<NSString *> *hit = [NSMutableArray array];
+
+        // 3.1 已知类：AVCaptureDevice（类+实例）、AVCapturePhotoOutput（实例）。
+        NSArray<Class> *knownClasses = @[[AVCaptureDevice class], [AVCapturePhotoOutput class]];
+        for (Class cls in knownClasses) {
             for (NSString *selName in classSels) {
                 SEL sel = NSSelectorFromString(selName);
-                if ([device respondsToSelector:sel]) {
+                if ([cls respondsToSelector:sel]) {
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(cls, sel, NO);
+                    [hit addObject:[NSString stringWithFormat:@"+[%@ %@]", NSStringFromClass(cls), selName]];
+                }
+                if ([cls isSubclassOfClass:[AVCaptureDevice class]] && device &&
+                    [device respondsToSelector:sel]) {
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(device, sel, NO);
-                    axs_yincamera_log(@"[photo] 主动调用实例方法 %@ 关闭快门声", selName);
+                    [hit addObject:[NSString stringWithFormat:@"-[%@ %@]", NSStringFromClass(cls), selName]];
                 }
             }
+        }
+
+        // 3.2 运行时全量扫描：找出所有响应 setShutterSound: / _setShutterSound: 的类，
+        //     对类方法和实例方法分别尝试置 NO（iOS 版本差异下的兜底）。
+        unsigned int ccount = 0;
+        Class *classes = objc_copyClassList(&ccount);
+        NSUInteger scanned = 0;
+        for (unsigned int i = 0; i < ccount; i++) {
+            Class cls = classes[i];
+            const char *cn = class_getName(cls);
+            if (!cn) continue;
+            NSString *cname = [NSString stringWithUTF8String:cn];
+            // 只看相机/AVFoundation/Celestial 相关类，避免遍历全部系统类造成卡顿。
+            if (!([cname containsString:@"AVCapture"] || [cname containsString:@"Camera"] ||
+                  [cname containsString:@"Celestial"] || [cname containsString:@"FigCapture"] ||
+                  [cname containsString:@"Shutter"])) {
+                continue;
+            }
+            scanned++;
+            for (NSString *selName in classSels) {
+                SEL sel = NSSelectorFromString(selName);
+                // 类方法
+                Method cm = class_getClassMethod(cls, sel);
+                if (cm) {
+                    Class meta = object_getClass(cls);
+                    if ([meta respondsToSelector:sel]) {
+                        ((void (*)(id, SEL, BOOL))objc_msgSend)(meta, sel, NO);
+                        [hit addObject:[NSString stringWithFormat:@"+[%@ %@]", cname, selName]];
+                    }
+                }
+                // 实例方法（仅当能安全创建/已有实例时不强行 alloc，避免副作用；
+                // 这里只记录类层面存在，真正实例调用由 AVCaptureDevice 路径覆盖）。
+            }
+        }
+        free(classes);
+
+        if (hit.count) {
+            axs_yincamera_log(@"[photo] 已通过 OC 开关静音: %@（扫描相机相关类 %lu 个）",
+                              [hit componentsJoinedByString:@", "], (unsigned long)scanned);
+        } else {
+            axs_yincamera_log(@"[photo] OC 快门开关在 iOS17 不可用（扫描 %lu 个相机相关类），依赖 AudioServices 底层拦截",
+                              (unsigned long)scanned);
         }
     } @catch (NSException *e) {
         axs_yincamera_log(@"[photo] 静音快门设置异常: %@", e.reason);
@@ -769,12 +819,18 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 
 - (void)axs_yincamera_fireHaptic {
     if (![self axs_yincamera_cfgBool:@"hapticFeedback" def:YES]) return;
+    // v5.6：SpringBoard 进程没有前台 key window，UIImpactFeedbackGenerator 常不振动。
+    // 主方案改用系统级 AudioServices 振动（不依赖 UIWindow，SB 可靠）；
+    // UIKit 触觉生成器作为辅助（在有 window 的场景，如面板/前台 App 内仍有效）。
+    axs_yincamera_playVibration();
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!self.feedbackGenerator) {
-            self.feedbackGenerator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
-        }
-        [self.feedbackGenerator prepare];
-        [self.feedbackGenerator impactOccurred];
+        @try {
+            if (!self.feedbackGenerator) {
+                self.feedbackGenerator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+            }
+            [self.feedbackGenerator prepare];
+            [self.feedbackGenerator impactOccurred];
+        } @catch (__unused NSException *e) {}
     });
 }
 
@@ -1008,10 +1064,12 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         settings.photoQualityPrioritization = AVCapturePhotoQualityPrioritizationBalanced;
     }
     // 拍照前应用静音快门（photoSilent 默认开启）。
-    axs_yincamera_applySilentShutter(self.videoInput.device,
-                                     [self axs_yincamera_cfgBool:@"photoSilent" def:YES]);
+    BOOL silent = [self axs_yincamera_cfgBool:@"photoSilent" def:YES];
+    axs_yincamera_applySilentShutter(self.videoInput.device, silent);
+    // 开启底层 AudioServices 拦截时间窗（必须在 capturePhoto 之前，快门声在曝光瞬间播放）。
+    if (silent) axs_yincamera_audioHookMarkPhotoTrigger();
     [self.photoOutput capturePhotoWithSettings:settings delegate:self];
-    axs_yincamera_log(@"[photo] 触发拍照: %@", self.lastPhotoURL.path);
+    axs_yincamera_log(@"[photo] 触发拍照: %@（静音=%d）", self.lastPhotoURL.path, silent);
     // 兜底：若 delegate 因异常始终不回调，10 秒后强制拆除临时会话，避免相机被长期占用。
     if (self.photoTemporary) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), self.sessionQueue, ^{
@@ -1119,6 +1177,19 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 - (void)captureOutput:(AVCapturePhotoOutput *)output
 didFinishProcessingPhoto:(AVCapturePhoto *)photo
                 error:(NSError *)error {
+    // 快门声通常在曝光瞬间（delegate 回调前）播放；延迟 0.6s 再汇总本次拦截到的 soundID，
+    // 既保证日志完整，又能在真机上确认 AudioServices 拦截是否命中。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        NSArray<NSNumber *> *blocked = axs_yincamera_audioHookDrainBlockedIDs();
+        if (blocked.count) {
+            axs_yincamera_log(@"[photo] ✔ AudioServices 已拦截快门音效 soundID=%@（共 %lu 次，已静音）",
+                              [blocked componentsJoinedByString:@","], (unsigned long)blocked.count);
+        } else {
+            axs_yincamera_log(@"[photo] AudioServices 本次未拦截到音效（若仍有声，说明快门声不走 AudioServices，需补 OC 类 hook）");
+        }
+        axs_yincamera_audioHookClearWindow();
+    });
     if (error) {
         axs_yincamera_log(@"[photo] 拍照失败: %@", error.localizedDescription);
         // 临时拍照会话失败时也要拆除，否则相机持续占用、指示灯常亮。
