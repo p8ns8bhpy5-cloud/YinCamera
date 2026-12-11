@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 #import <Photos/Photos.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreHaptics/CoreHaptics.h>
 #import <unistd.h>
 #import <errno.h>
 #import <objc/message.h>
@@ -284,6 +285,9 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 @property (nonatomic, strong) AVCaptureMovieFileOutput *movieOutput;
 @property (nonatomic, strong) AVAudioRecorder *audioRecorder;
 @property (nonatomic, strong) UIImpactFeedbackGenerator *feedbackGenerator;
+// v5.8.4：CoreHaptics 独立触觉引擎（绕开 AudioServices 在录音会话下的抑制）。
+@property (nonatomic, strong) CHHapticEngine *hapticEngine;
+@property (nonatomic, assign) BOOL hapticEngineReady;
 
 @property (atomic, assign, readwrite) BOOL axs_yincamera_isVideoRecording;
 @property (atomic, assign, readwrite) BOOL axs_yincamera_isAudioRecording;
@@ -529,6 +533,11 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         // SpringBoard 客户端不再安装已证明无效的 FigCapture 补丁。
         [self.session startRunning];
         if (self.session.isRunning) {
+            // v5.8.4：startRunning 后 AVCaptureSession 可能已重新配置音频会话，
+            // 这里再确保一次“录音中允许触觉”，并读回实际值供真机诊断。
+            if ([tag hasPrefix:@"video"]) {
+                [self axs_yincamera_ensureHapticsAllowedAndReadBack];
+            }
             if (attempt > 1) axs_yincamera_log(@"[%@] 第 %d 次尝试进入 running 成功", tag, attempt);
             return YES;
         }
@@ -882,6 +891,99 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 
 #pragma mark - 反馈 / 状态广播
 
+// v5.8.4：在振动前一刻强制打开“录音中允许触觉/系统声音”，并读回实际值。
+// AVCaptureSession startRunning 可能重新配置音频会话、把该属性重置为默认 NO，
+// 因此不能只在 setupSession 时设一次；每次振动前都确保为 YES。
+- (BOOL)axs_yincamera_ensureHapticsAllowedAndReadBack {
+    AVAudioSession *s = [AVAudioSession sharedInstance];
+    if (![s respondsToSelector:@selector(setAllowHapticsAndSystemSoundsDuringRecording:error:)]) {
+        return NO;
+    }
+    NSError *err = nil;
+    BOOL setOk = [s setAllowHapticsAndSystemSoundsDuringRecording:YES error:&err];
+    BOOL readBack = s.allowHapticsAndSystemSoundsDuringRecording;
+    axs_yincamera_log(@"[haptic] 录音触觉开关 set=%@ 读回=%@%@",
+                      setOk ? @"YES" : @"NO",
+                      readBack ? @"YES" : @"NO",
+                      err ? [NSString stringWithFormat:@" err=%@", err.localizedDescription] : @"");
+    return readBack;
+}
+
+// v5.8.4：CoreHaptics 独立引擎通道。它走系统 haptic server，不经过 AudioServices
+// 的“录音抑制系统声音”策略，也不依赖 UIWindowScene，作为录像中强制振动的主力候选。
+- (BOOL)axs_yincamera_playCoreHaptic {
+    @try {
+        if (!self.hapticEngine) {
+            NSError *initErr = nil;
+            // 绑定当前音频会话，使引擎与录像会话共享中断/路由状态。
+            CHHapticEngine *engine =
+                [[CHHapticEngine alloc] initWithAudioSession:[AVAudioSession sharedInstance]
+                                                       error:&initErr];
+            if (!engine || initErr) {
+                axs_yincamera_log(@"[haptic] CoreHaptics 引擎创建失败: %@",
+                                  initErr.localizedDescription);
+                return NO;
+            }
+            engine.playsAudioOnly = NO;
+            __weak typeof(self) weakSelf = self;
+            engine.resetHandler = ^{
+                axs_yincamera_log(@"[haptic] CoreHaptics 引擎被系统重置，将在下次振动时重建");
+                weakSelf.hapticEngineReady = NO;
+                weakSelf.hapticEngine = nil;
+            };
+            self.hapticEngine = engine;
+        }
+        NSError *startErr = nil;
+        if (!self.hapticEngineReady) {
+            BOOL started = [self.hapticEngine startAndReturnError:&startErr];
+            if (!started || startErr) {
+                axs_yincamera_log(@"[haptic] CoreHaptics 启动失败: %@",
+                                  startErr.localizedDescription);
+                return NO;
+            }
+            self.hapticEngineReady = YES;
+        }
+        // 一次重型瞬态触觉：强度 1.0、锐度 0.9、时长 0.18s。
+        CHHapticEventParameter *intensity =
+            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity
+                                                        value:1.0];
+        CHHapticEventParameter *sharpness =
+            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness
+                                                            value:0.9];
+        CHHapticEvent *event =
+            [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
+                                          parameters:@[intensity, sharpness]
+                                        relativeTime:0.0
+                                            duration:0.18];
+        NSError *patErr = nil;
+        CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[event]
+                                                              parameters:@[]
+                                                                   error:&patErr];
+        if (!pattern || patErr) {
+            axs_yincamera_log(@"[haptic] CoreHaptics 模式创建失败: %@", patErr.localizedDescription);
+            return NO;
+        }
+        NSError *playerErr = nil;
+        id<CHHapticPatternPlayer> player =
+            [self.hapticEngine createPlayerWithPattern:pattern error:&playerErr];
+        if (!player || playerErr) {
+            axs_yincamera_log(@"[haptic] CoreHaptics 播放器创建失败: %@", playerErr.localizedDescription);
+            return NO;
+        }
+        NSError *playErr = nil;
+        BOOL played = [player startAtTime:0.0 error:&playErr];
+        if (!played || playErr) {
+            axs_yincamera_log(@"[haptic] CoreHaptics 播放失败: %@", playErr.localizedDescription);
+            return NO;
+        }
+        axs_yincamera_log(@"[haptic] CoreHaptics 重型瞬态已播放");
+        return YES;
+    } @catch (NSException *e) {
+        axs_yincamera_log(@"[haptic] CoreHaptics 异常: %@", e.reason);
+        return NO;
+    }
+}
+
 - (void)axs_yincamera_fireHaptic {
     if (![self axs_yincamera_cfgBool:@"hapticFeedback" def:YES]) {
         axs_yincamera_log(@"[haptic] 跳过：hapticFeedback=NO");
@@ -892,8 +994,18 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
     // 每次新建后立即 impact（预热未完成），真机表现为“日志显示已调用但没有振动”。
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
-            // 1) UIKit 重型触觉：复用长期 generator（首次在主线程创建并 prepare 预热），
-            //    避免每次新建导致第一次 impact 被系统丢弃。
+            // 0) 诊断：确认主线程 block 确实执行，并记录 App 前后台状态（区分后台/锁屏抑制）。
+            UIApplicationState appState = [UIApplication sharedApplication].applicationState;
+            NSString *stateStr = appState == UIApplicationStateActive ? @"Active前台"
+                                : appState == UIApplicationStateInactive ? @"Inactive过渡"
+                                : @"Background后台";
+            axs_yincamera_log(@"[haptic] 主线程触觉block执行 appState=%@ 录像中=%d",
+                              stateStr, (int)self.axs_yincamera_isVideoRecording);
+
+            // 1) 振动前一刻强制打开录音触觉开关并读回（排除 AVCaptureSession 重置）。
+            [self axs_yincamera_ensureHapticsAllowedAndReadBack];
+
+            // 2) UIKit 重型触觉：复用长期 generator（首次在主线程创建并 prepare 预热）。
             UIImpactFeedbackGenerator *gen = self.feedbackGenerator;
             if (!gen) {
                 gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
@@ -902,24 +1014,28 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
             [gen prepare];
             [gen impactOccurred];
 
-            // 2) 系统级振动（不依赖 UIWindow，SpringBoard 进程可靠）：
-            //    1519 为同机 SneakyCam 真机验证有效的振动 ID，直接走 AudioToolbox 原始实现，
-            //    绕过本 dylib 的 __interpose 重绑定。
+            // 3) CoreHaptics 独立引擎通道（v5.8.4 主力，绕开 AudioServices 录音抑制）。
+            BOOL okCore = [self axs_yincamera_playCoreHaptic];
+
+            // 4) 系统级振动 1519（同机 SneakyCam 验证 ID），直调原始实现绕过自身 interpose。
             BOOL ok1519 = axs_yincamera_playSystemSoundDirect(1519);
 
-            // 3) v5.8.3 强制兜底：显式振动模式字典（直接驱动 Taptic Engine）。
-            //    即使录音会话仍抑制普通系统声音，该私有入口也尽量强制振动；
-            //    与上面的 1519 时间极近，系统会合并为一次强反馈，不会振两次。
+            // 5) 警报级通道 PlayAlertSound(1519)，优先级高于普通系统声音。
+            BOOL okAlert = axs_yincamera_playAlertSoundDirect(1519);
+
+            // 6) 显式振动模式字典（私有入口，作为额外兜底）。
             BOOL okPattern = axs_yincamera_playHapticPatternDirect(@[@120.0], 1.0);
 
-            // 4) 0.08s 后补一次标准振动 4095(kSystemSoundID_Vibrate)，系统会合并为一次强反馈。
+            // 7) 0.08s 后补一次标准振动 4095，系统会合并为一次强反馈。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 axs_yincamera_playSystemSoundDirect(4095);
             });
 
-            axs_yincamera_log(@"[haptic] 触发 强度=重 UIKit=已派发 系统振动1519=%@ 显式模式=%@",
+            axs_yincamera_log(@"[haptic] 触发完成 UIKit=已派发 CoreHaptics=%@ 1519=%@ Alert=%@ 显式模式=%@",
+                             okCore ? @"成功" : @"失败",
                              ok1519 ? @"已调用" : @"失败",
+                             okAlert ? @"已调用" : @"失败",
                              okPattern ? @"已调用" : @"失败");
         } @catch (NSException *e) {
             axs_yincamera_log(@"[haptic] 主线程触觉异常: %@", e.reason);

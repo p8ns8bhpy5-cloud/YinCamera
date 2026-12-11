@@ -48,6 +48,10 @@ BOOL axs_yincamera_playSystemSoundDirect(SystemSoundID sid);
 // 4095 标准振动由调用方按需补充。返回是否成功拿到原始函数指针。
 BOOL axs_yincamera_playSystemVibrationDirect(void);
 
+// v5.8.4：直接调用 AudioToolbox 原始 PlayAlertSound（警报级，优先级高于普通系统声音），
+// 绕过本 dylib 的 __interpose。返回是否成功拿到并调用原始函数。
+BOOL axs_yincamera_playAlertSoundDirect(SystemSoundID sid);
+
 // v5.8.3：显式振动模式通道（私有 AudioServicesPlaySystemSoundWithVibration）。
 // 传入 VibePattern（[BOOL 是否振动, 毫秒时长, ...] 交替）与 Intensity(0~1)，
 // 直接驱动 Taptic Engine，作为“录音会话抑制普通系统振动”时的强制兜底。

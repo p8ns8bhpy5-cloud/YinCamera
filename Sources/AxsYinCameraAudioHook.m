@@ -190,6 +190,26 @@ BOOL axs_yincamera_playSystemVibrationDirect(void) {
     return axs_yincamera_playSystemSoundDirect(1519);
 }
 
+BOOL axs_yincamera_playAlertSoundDirect(SystemSoundID sid) {
+    // v5.8.4：警报级系统声音直调。PlayAlertSound 走更高优先级的警报通道，
+    // 在录音会话抑制普通 PlaySystemSound 触觉时，作为额外的强制反馈通道。
+    axs_audio_ensureOrig();
+    if (g_axs_origPlayAlertSound) {
+        @try {
+            g_axs_origPlayAlertSound(sid);
+            return YES;
+        } @catch (__unused NSException *e) {
+            return NO;
+        }
+    }
+    @try {
+        AudioServicesPlayAlertSound(sid);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
 BOOL axs_yincamera_playHapticPatternDirect(NSArray<NSNumber *> *onOffMs, double intensity) {
     // v5.8.3：显式振动模式。VibePattern 为 [BOOL 是否振动, 毫秒时长, ...] 交替序列。
     // 该入口直接携带振动模式字典，作为录音会话抑制普通系统声音时的强制兜底通道。

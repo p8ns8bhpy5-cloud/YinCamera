@@ -12,7 +12,7 @@ AxsYinCamera_FILES = $(wildcard Hooks/*.xm Sources/*.m)
 # -Wno-unused-*：迭代中的插件保留了若干备用方法/诊断变量，未使用不影响运行，
 # 避免 Theos 默认 -Werror 把“未使用变量/函数”提升为编译失败。
 AxsYinCamera_CFLAGS = -fobjc-arc -I./Headers -I./Sources -Wno-unused-variable -Wno-unused-function -Wno-unused-const-variable -Wno-unused-parameter
-AxsYinCamera_FRAMEWORKS = UIKit Foundation CoreFoundation AVFoundation AVFAudio AudioToolbox CoreMedia CoreGraphics QuartzCore Photos CoreLocation
+AxsYinCamera_FRAMEWORKS = UIKit Foundation CoreFoundation AVFoundation AVFAudio AudioToolbox CoreHaptics CoreMedia CoreGraphics QuartzCore Photos CoreLocation
 
 # NathanLR + ElleKit 进程内只有 libellekit，没有 CydiaSubstrate.framework。
 # 全部使用运行时 method_setImplementation（不引用 MSHookMessageEx），因此不链接
