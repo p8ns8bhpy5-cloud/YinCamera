@@ -294,6 +294,9 @@ static void axs_yincamera_installNotifications(void) {
             if (isSB) {
                 @try { axs_yincamera_installVolumeHooks(); }
                 @catch (NSException *e) { axs_yincamera_log(@"[install] 音量键挂接段异常: %@", e.reason); }
+                // 提前安装全局快门静音 hook（不依赖首次拍照），覆盖 iOS17 快门声播放类。
+                @try { [AxsYinCameraRecorder axs_yincamera_installShutterSilence]; }
+                @catch (NSException *e) { axs_yincamera_log(@"[install] 快门静音挂接段异常: %@", e.reason); }
                 axs_yincamera_log(@"[install] 隐相机已注入 SpringBoard（采集 + 手势进程）");
             } else if (isDaemon) {
                 @try { [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_install]; }

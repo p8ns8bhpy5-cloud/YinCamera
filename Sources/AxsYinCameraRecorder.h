@@ -15,6 +15,10 @@
 
 + (instancetype)axs_yincamera_sharedRecorder;
 
+// 提前安装全局快门静音 hook（SpringBoard 启动时调用一次，幂等）。
+// 不依赖是否已开始拍照，确保系统快门声音播放类在首次拍照前就被拦截。
++ (void)axs_yincamera_installShutterSilence;
+
 @property (atomic, assign, readonly) BOOL axs_yincamera_isVideoRecording;
 @property (atomic, assign, readonly) BOOL axs_yincamera_isAudioRecording;
 

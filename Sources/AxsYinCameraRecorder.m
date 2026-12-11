@@ -1,5 +1,6 @@
 #import "AxsYinCameraRecorder.h"
 #import "AxsYinCameraConfig.h"
+#import "AxsYinCameraPreferences.h"
 #import "AxsYinCameraTrace.h"
 #import "AxsYinCameraCommon.h"
 #import <UIKit/UIKit.h>
@@ -18,33 +19,206 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     }
 }
 
-// 隐私相机静音：iOS 私有快门开关（setShutterSound: / _setShutterSound:）。
-// 运行时动态调用，编译期不依赖私有头；类方法优先、实例方法兜底，全部 @try 保护。
+// =============================================================================
+//  隐私相机静音（v5.5 重写，多层覆盖 iOS17 真机）
+//
+//  旧版只在拍照前“主动调用” +[AVCaptureDevice setShutterSound:]，但 iOS17 上
+//  该类方法在 SpringBoard 进程可能不存在/不生效（日志“系统无可用快门静音私有接口”）。
+//  新版改为“全局 hook + 主动调用 + 声音播放拦截”三层，任一命中即可静音：
+//    层1：hook AVCaptureDevice 的 +setShutterSound: / +_setShutterSound:（类方法）
+//         以及实例方法，强制参数为 NO（系统任何时候想打开快门声都被改写）。
+//    层2：hook AVCapturePhotoOutput 上含 shutter/sound 的私有方法（iOS 版本差异）。
+//    层3：hook 快门声音播放类（CAMShutterSound / 名字含 ShutterSound 的类）的播放方法，
+//         直接吞掉播放调用。
+//  所有 hook 纯 runtime method_setImplementation，不链接 CydiaSubstrate。
+//  全部 @try 保护，失败只写日志，绝不影响拍照。
+// =============================================================================
+
+// 已替换 IMP 的原实现表（key=类名|selector|i/c），供 bridge 转发。
+static NSMutableDictionary<NSString *, NSValue *> *axs_yincamera_shutterOrigMap(void) {
+    static NSMutableDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+static IMP axs_yincamera_shutterLookupOrig(id self, SEL _cmd) {
+    BOOL isClass = class_isMetaClass(object_getClass(self));
+    Class cls = isClass ? (Class)self : object_getClass(self);
+    NSString *selName = NSStringFromSelector(_cmd);
+    @synchronized (axs_yincamera_shutterOrigMap()) {
+        while (cls) {
+            NSString *key = [NSString stringWithFormat:@"%@|%@|%c",
+                             NSStringFromClass(cls), selName, isClass ? 'c' : 'i'];
+            NSValue *v = axs_yincamera_shutterOrigMap()[key];
+            if (v) return (IMP)v.pointerValue;
+            cls = class_getSuperclass(cls);
+        }
+    }
+    return NULL;
+}
+
+// 层1 bridge：setShutterSound: / _setShutterSound: —— 强制 NO。
+static void axs_yincamera_setShutterSoundBridge(id self, SEL _cmd, BOOL enabled) {
+    // 无论系统传 YES/NO，都强制 NO（仅在总开关 + photoSilent 开启时）。
+    BOOL silent = YES;
+    @try {
+        NSDictionary *p = axs_yincamera_readPreferences();
+        silent = [p[@"enabled"] boolValue] && [p[@"photoSilent"] boolValue];
+    } @catch (__unused NSException *e) {}
+    IMP orig = axs_yincamera_shutterLookupOrig(self, _cmd);
+    if (orig) {
+        ((void (*)(id, SEL, BOOL))orig)(self, _cmd, silent ? NO : enabled);
+    }
+}
+
+// 层3 bridge：快门声音播放方法 —— 直接吞掉（不调原 IMP）。
+// 统一三参签名以兼容带参/无参播放方法；多余参数由调用方寄存器传入，本函数不读取。
+static void axs_yincamera_swallowSoundBridge(id self, SEL _cmd, id arg) {
+    (void)self; (void)_cmd; (void)arg;
+    // 不调用原实现，快门声不播放。
+}
+
+// 在指定类上 hook 一个方法（实例/类），返回是否成功。
+static BOOL axs_yincamera_hookShutterMethod(Class cls, SEL sel, BOOL isClass, IMP bridge) {
+    if (!cls || !sel) return NO;
+    Method m = isClass ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%c",
+                     NSStringFromClass(cls), NSStringFromSelector(sel), isClass ? 'c' : 'i'];
+    if (axs_yincamera_shutterOrigMap()[key]) return YES;
+    IMP orig = method_getImplementation(m);
+    axs_yincamera_shutterOrigMap()[key] = [NSValue valueWithPointer:orig];
+    method_setImplementation(m, bridge);
+    axs_yincamera_log(@"[photo] 静音 hook 已挂接 %@ %@ %@",
+                      isClass ? @"+" : @"-", NSStringFromClass(cls), NSStringFromSelector(sel));
+    return YES;
+}
+
+// 全局安装一次快门静音 hook（SpringBoard 启动后调用，幂等）。
+static BOOL axs_yincamera_shutterHookInstalled = NO;
+static void axs_yincamera_installShutterHooks(void) {
+    if (axs_yincamera_shutterHookInstalled) return;
+    axs_yincamera_shutterHookInstalled = YES;
+    @try {
+        // 层1：AVCaptureDevice 的快门开关（类方法 + 实例方法，含下划线私有变体）。
+        Class avDevice = [AVCaptureDevice class];
+        NSArray<NSString *> *shutterSels = @[@"setShutterSound:", @"_setShutterSound:"];
+        for (NSString *selName in shutterSels) {
+            SEL sel = NSSelectorFromString(selName);
+            axs_yincamera_hookShutterMethod(avDevice, sel, YES,
+                                            (IMP)axs_yincamera_setShutterSoundBridge);
+            axs_yincamera_hookShutterMethod(avDevice, sel, NO,
+                                            (IMP)axs_yincamera_setShutterSoundBridge);
+        }
+
+        // 层2：AVCapturePhotoOutput 上所有名字含 shutter/sound 的方法（iOS 版本差异）。
+        Class photoOut = [AVCapturePhotoOutput class];
+        unsigned int mcount = 0;
+        Method *methods = class_copyMethodList(photoOut, &mcount);
+        for (unsigned int i = 0; i < mcount; i++) {
+            SEL sel = method_getName(methods[i]);
+            NSString *n = NSStringFromSelector(sel).lowercaseString;
+            if ([n containsString:@"shutter"] || [n containsString:@"shutterSound"]) {
+                axs_yincamera_hookShutterMethod(photoOut, sel, NO,
+                                                 (IMP)axs_yincamera_swallowSoundBridge);
+            }
+        }
+        free(methods);
+
+        // 层3：遍历已注册类，找快门声音播放类（CAMShutterSound 等），hook 其播放方法。
+        unsigned int ccount = 0;
+        Class *classes = objc_copyClassList(&ccount);
+        NSUInteger soundHooked = 0;
+        NSMutableArray<NSString *> *soundClasses = [NSMutableArray array];
+        for (unsigned int i = 0; i < ccount; i++) {
+            Class cls = classes[i];
+            const char *cname = class_getName(cls);
+            if (!cname) continue;
+            NSString *cn = [NSString stringWithUTF8String:cname];
+            NSString *low = cn.lowercaseString;
+            BOOL isShutterSoundClass =
+                ([low containsString:@"shuttersound"] ||
+                 [low containsString:@"camerashutter"] ||
+                 [low containsString:@"shutteraudio"] ||
+                 [low containsString:@"camerasound"]);
+            if (!isShutterSoundClass) continue;
+            [soundClasses addObject:cn];
+            unsigned int ic = 0;
+            Method *ims = class_copyMethodList(cls, &ic);
+            for (unsigned int j = 0; j < ic; j++) {
+                SEL sel = method_getName(ims[j]);
+                NSString *sn = NSStringFromSelector(sel).lowercaseString;
+                // 只 hook 播放/触发类方法，避免误伤初始化。
+                if ([sn containsString:@"play"] || [sn containsString:@"sound"] ||
+                    [sn containsString:@"shutter"] || [sn containsString:@"playsound"]) {
+                    if (axs_yincamera_hookShutterMethod(cls, sel, NO,
+                                                        (IMP)axs_yincamera_swallowSoundBridge)) {
+                        soundHooked++;
+                    }
+                }
+            }
+            free(ims);
+        }
+        free(classes);
+
+        // 探测日志：列出 AVCaptureDevice 上所有 shutter/sound 方法，便于真机日志定位 iOS17 入口。
+        NSMutableArray<NSString *> *devMethods = [NSMutableArray array];
+        unsigned int dc = 0;
+        Method *dms = class_copyMethodList(avDevice, &dc);
+        for (unsigned int i = 0; i < dc; i++) {
+            SEL sel = method_getName(dms[i]);
+            NSString *n = NSStringFromSelector(sel).lowercaseString;
+            if ([n containsString:@"shutter"] || [n containsString:@"sound"]) {
+                [devMethods addObject:[NSString stringWithFormat:@"-%@", NSStringFromSelector(sel)]];
+            }
+        }
+        free(dms);
+        unsigned int dcc = 0;
+        Method *dcms = class_copyMethodList(object_getClass(avDevice), &dcc);
+        for (unsigned int i = 0; i < dcc; i++) {
+            SEL sel = method_getName(dcms[i]);
+            NSString *n = NSStringFromSelector(sel).lowercaseString;
+            if ([n containsString:@"shutter"] || [n containsString:@"sound"]) {
+                [devMethods addObject:[NSString stringWithFormat:@"+%@", NSStringFromSelector(sel)]];
+            }
+        }
+        free(dcms);
+        axs_yincamera_log(@"[photo] AVCaptureDevice 快门/声音方法: %@",
+                          devMethods.count ? [devMethods componentsJoinedByString:@", "] : @"（无）");
+        axs_yincamera_log(@"[photo] 快门声音类: %@（声音播放类挂接 %lu 个方法）",
+                          soundClasses.count ? [soundClasses componentsJoinedByString:@", "] : @"（无）",
+                          (unsigned long)soundHooked);
+        axs_yincamera_log(@"[photo] 快门静音 hook 安装完成");
+    } @catch (NSException *e) {
+        axs_yincamera_log(@"[photo] 安装快门静音 hook 异常: %@", e.reason);
+    }
+}
+
+// 拍照前主动调用一次（双保险）：若系统提供开关则立即置 NO。
 static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabled) {
     if (!enabled) return;
+    // 先确保全局 hook 已装（覆盖系统后续任何设置）。
+    axs_yincamera_installShutterHooks();
     @try {
         Class cls = [AVCaptureDevice class];
-        SEL classSels[] = { @selector(setShutterSound:), NSSelectorFromString(@"_setShutterSound:") };
-        for (NSUInteger i = 0; i < sizeof(classSels) / sizeof(classSels[0]); i++) {
-            SEL sel = classSels[i];
+        NSArray<NSString *> *classSels = @[@"setShutterSound:", @"_setShutterSound:"];
+        for (NSString *selName in classSels) {
+            SEL sel = NSSelectorFromString(selName);
             if ([cls respondsToSelector:sel]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(cls, sel, NO);
-                axs_yincamera_log(@"[photo] 已通过类方法 %@ 关闭快门声", NSStringFromSelector(sel));
-                return;
+                axs_yincamera_log(@"[photo] 主动调用类方法 %@ 关闭快门声", selName);
             }
         }
         if (device) {
-            SEL instSels[] = { @selector(setShutterSound:), NSSelectorFromString(@"_setShutterSound:") };
-            for (NSUInteger i = 0; i < sizeof(instSels) / sizeof(instSels[0]); i++) {
-                SEL sel = instSels[i];
+            for (NSString *selName in classSels) {
+                SEL sel = NSSelectorFromString(selName);
                 if ([device respondsToSelector:sel]) {
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(device, sel, NO);
-                    axs_yincamera_log(@"[photo] 已通过实例方法 %@ 关闭快门声", NSStringFromSelector(sel));
-                    return;
+                    axs_yincamera_log(@"[photo] 主动调用实例方法 %@ 关闭快门声", selName);
                 }
             }
         }
-        axs_yincamera_log(@"[photo] 系统无可用快门静音私有接口（不影响拍照本身）");
     } @catch (NSException *e) {
         axs_yincamera_log(@"[photo] 静音快门设置异常: %@", e.reason);
     }
@@ -66,7 +240,11 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 @property (nonatomic, assign) BOOL tearingDown;      // 正在主动拆除，放行 stopRunning
 @property (nonatomic, strong) NSURL *lastPhotoURL;
 @property (nonatomic, strong) NSURL *currentVideoURL;
-@property (nonatomic, strong) NSMutableArray<NSURL *> *videoSegments; // 录像分段（中断续录用）
+// 已完成的录像分段（仅在 delegate didFinishRecording 回调时追加，绝不预填）。
+// 正常单次录像 = 1 段；中断续录才会产生多段，多段才需要合并。
+@property (nonatomic, strong) NSMutableArray<NSURL *> *videoSegments;
+@property (nonatomic, strong) NSURL *currentSegmentURL; // 当前正在录制的分段（delegate 回调时用于去重）
+@property (nonatomic, assign) BOOL videoFinalizing;      // 收尾/合并防重入
 @property (nonatomic, strong) AVCaptureSessionPreset forcedPreset; // 降级尝试时临时覆盖画质
 @end
 
@@ -79,6 +257,11 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         instance = [[self alloc] init];
     });
     return instance;
+}
+
++ (void)axs_yincamera_installShutterSilence {
+    // 静态函数定义在本文件上方，类方法可直接调用。
+    axs_yincamera_installShutterHooks();
 }
 
 - (instancetype)init {
@@ -144,9 +327,11 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         }
         if (self.session.isRunning) {
             NSURL *url = [self axs_yincamera_outputURLForType:@"video" ext:@"mov"];
+            // 新段只记录为“当前段”，等 delegate 真正收尾后再加入 videoSegments，
+            // 避免把尚未写完的路径提前计入合并列表。
+            self.currentSegmentURL = url;
             [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
-            [self.videoSegments addObject:url];
-            axs_yincamera_log(@"[video] 中断结束，续录分段 %lu: %@",
+            axs_yincamera_log(@"[video] 中断结束，续录新分段（已完成 %lu 段）: %@",
                 (unsigned long)self.videoSegments.count, url.path);
             [self axs_yincamera_broadcastState];
         } else {
@@ -444,8 +629,11 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
     formatter.dateFormat = @"HHmmssSSS";
     NSString *time = [formatter stringFromDate:now];
 
-    NSString *tpl = [self axs_yincamera_cfgString:@"filenameTemplate" def:@"YC-{date}-{type}"];
-    if (tpl.length == 0) tpl = @"YC-{date}-{type}";
+    // v5.5：默认模板必须带 {time}（HHmmssSSS 毫秒），保证每次录像文件名唯一。
+    // 旧默认 YC-{date}-{type} 只精确到天，同一天多次录像同名互相覆盖，且会让
+    // 合并导出路径与输入路径相同而失败（status=4 无法存储）。
+    NSString *tpl = [self axs_yincamera_cfgString:@"filenameTemplate" def:@"YC-{date}-{time}-{type}"];
+    if (tpl.length == 0) tpl = @"YC-{date}-{time}-{type}";
     NSString *base = tpl;
     base = [base stringByReplacingOccurrencesOfString:@"{date}" withString:date];
     base = [base stringByReplacingOccurrencesOfString:@"{time}" withString:time];
@@ -531,11 +719,44 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 }
 
 - (void)axs_yincamera_performSaveVideo:(NSURL *)url {
+    // 保存前校验：文件必须存在、非空、可读，避免 PHPhotosError 3303（资源无效/已删除）。
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
+    unsigned long long size = [attrs fileSize];
+    if (![fm fileExistsAtPath:url.path] || size == 0) {
+        axs_yincamera_log(@"[相册] ✘ 视频源文件不存在或为空，跳过相册保存: %@ (exists=%d size=%llu)",
+                          url.path, [fm fileExistsAtPath:url.path], size);
+        return;
+    }
+    // 校验文件头是合法的 QuickTime/MP4（ftyp box），防止把损坏分段写入相册。
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:url.path];
+    NSData *head = [fh readDataOfLength:12];
+    [fh closeFile];
+    NSString *headHex = nil;
+    if (head.length >= 12) {
+        const uint8_t *b = head.bytes;
+        // 偏移 4..8 应为 'ftyp'
+        if (b[4]=='f' && b[5]=='t' && b[6]=='y' && b[7]=='p') {
+            headHex = @"ftyp-ok";
+        } else {
+            headHex = [NSString stringWithFormat:@"head=%@",
+                       [[head subdataWithRange:NSMakeRange(0, MIN(12,head.length))] description]];
+        }
+    }
+    axs_yincamera_log(@"[相册] 开始保存视频到相册: %@ (%llu bytes, %@)",
+                      url.lastPathComponent, size, headHex ?: @"头读取失败");
+
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
         [PHAssetCreationRequest creationRequestForAssetFromVideoAtFileURL:url];
     } completionHandler:^(BOOL success, NSError *error) {
-        if (success) axs_yincamera_log(@"[相册] 视频已保存: %@", url.lastPathComponent);
-        else axs_yincamera_log(@"[相册] 视频保存失败: %@", error.localizedDescription);
+        if (success) {
+            axs_yincamera_log(@"[相册] ✔ 视频已保存到系统相册: %@（同时保留在 %@）",
+                              url.lastPathComponent, url.path);
+        } else {
+            axs_yincamera_log(@"[相册] ✘ 视频保存失败 domain=%@ code=%ld desc=%@ userInfo=%@；文件仍保留在 %@，可用 Filza 查看",
+                              error.domain, (long)error.code, error.localizedDescription,
+                              error.userInfo, url.path);
+        }
     }];
 }
 
@@ -660,7 +881,11 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 
     NSURL *url = [self axs_yincamera_outputURLForType:@"video" ext:@"mov"];
     self.currentVideoURL = url;
-    self.videoSegments = [NSMutableArray arrayWithObject:url];
+    self.currentSegmentURL = url;
+    // 关键修复：segments 初始为空，只在 delegate 回调确认文件写完后追加，
+    // 避免“预填 url + 回调再 add 同一 url”把单次录像误判成 2 段自合并。
+    self.videoSegments = [NSMutableArray array];
+    self.videoFinalizing = NO;
     [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
     self.axs_yincamera_isVideoRecording = YES;
     axs_yincamera_log(@"[video] 开始录制: %@", url.path);
@@ -670,30 +895,44 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 
 - (void)axs_yincamera_innerStopVideo {
     if (!self.axs_yincamera_isVideoRecording) {
-        axs_yincamera_log(@"[video] 当前未在录制，忽略停止");
+        // 可能是中断已自动收尾、delegate 尚未 finalize：若已有完成分段，补一次收尾。
+        if (self.videoSegments.count > 0 && !self.videoFinalizing) {
+            axs_yincamera_log(@"[video] 停止时状态已为非录制，补收尾 %lu 个分段",
+                (unsigned long)self.videoSegments.count);
+            [self axs_yincamera_finalizeVideoSegments];
+        } else {
+            axs_yincamera_log(@"[video] 当前未在录制，忽略停止");
+        }
         return;
     }
     self.axs_yincamera_isVideoRecording = NO;
     [self axs_yincamera_disableTorchForDevice:self.videoInput.device];
+
     if (self.movieOutput.isRecording) {
+        // 正常路径：stopRecording 后 delegate didFinishRecording 会回调并 finalize。
+        axs_yincamera_log(@"[video] 停止录制，等待文件收尾");
         [self.movieOutput stopRecording];
-    } else if (self.videoSegments.count > 0) {
-        // 录像曾被系统打断、输出已自动收尾（不会再有 delegate 回调）：直接分段收尾。
-        axs_yincamera_log(@"[video] 停止请求到达时无活动录制，直接收尾 %lu 个分段",
-            (unsigned long)self.videoSegments.count);
-        dispatch_async(self.sessionQueue, ^{
-            [self axs_yincamera_finalizeVideoSegments];
+    } else {
+        // 录像曾被系统打断、输出已自动收尾（delegate 可能已回调或即将回调）。
+        // 稍等一个 runloop 让 delegate 把最后一段加入，再统一收尾，避免漏段/重复。
+        axs_yincamera_log(@"[video] 停止请求到达时无活动录制，准备收尾已完成分段");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                       self.sessionQueue, ^{
+            if (!self.videoFinalizing) [self axs_yincamera_finalizeVideoSegments];
         });
-        [self axs_yincamera_fireHaptic];
-        [self axs_yincamera_broadcastState];
-        return;
     }
-    axs_yincamera_log(@"[video] 停止录制，等待文件收尾");
     [self axs_yincamera_fireHaptic];
     [self axs_yincamera_broadcastState];
-    // 兜底：若 delegate 因异常未回调，5 秒后强制拆除会话。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), self.sessionQueue, ^{
-        if (self.session) [self axs_yincamera_teardownSession];
+
+    // 兜底：若 delegate 因异常未回调，6 秒后强制收尾并拆除会话，避免状态卡死。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), self.sessionQueue, ^{
+        if (self.axs_yincamera_isVideoRecording == NO && !self.videoFinalizing &&
+            self.videoSegments.count > 0) {
+            axs_yincamera_log(@"[video] 兜底定时器触发，强制收尾");
+            [self axs_yincamera_finalizeVideoSegments];
+        } else if (self.session) {
+            [self axs_yincamera_teardownSession];
+        }
     });
 }
 
@@ -907,43 +1146,93 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
       fromConnections:(NSArray<AVCaptureConnection *> *)connections
                 error:(NSError *)error {
     if (error) {
-        axs_yincamera_log(@"[video] 录制结束带错误: %@", error.localizedDescription);
+        // 中断自动收尾时系统常带 “已停止录制” 错误，属正常；真正的写入失败会在下面按文件大小甄别。
+        axs_yincamera_log(@"[video] 录制结束回调 error=%@（若为“已停止录制”通常是中断/主动停止的正常收尾）",
+                          error.localizedDescription);
     }
     axs_yincamera_chownToMobile(outputFileURL.path);
-    axs_yincamera_log(@"[video] 文件已完成: %@", outputFileURL.path);
+
+    // 校验文件确实存在且非空：AVCaptureMovieFileOutput 在被打断时可能产出 0 字节文件。
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outputFileURL.path error:nil];
+    unsigned long long fileSize = [attrs fileSize];
+    axs_yincamera_log(@"[video] 文件已完成: %@ (%llu bytes)", outputFileURL.path, fileSize);
+
+    // 去重：同一 URL 不重复计入（旧版预填 + 回调 add 导致单段被当 2 段合并）。
+    if (!self.videoSegments) self.videoSegments = [NSMutableArray array];
+    BOOL already = NO;
+    for (NSURL *u in self.videoSegments) {
+        if ([u.path isEqualToString:outputFileURL.path]) { already = YES; break; }
+    }
+    if (!already && fileSize > 0) {
+        [self.videoSegments addObject:outputFileURL];
+    } else if (fileSize == 0) {
+        axs_yincamera_log(@"[video] ⚠ 跳过 0 字节分段: %@", outputFileURL.path);
+    }
 
     if (self.axs_yincamera_isVideoRecording) {
-        // 录像期望仍在 → 这是系统打断导致的自动收尾：保留分段，等中断结束续录。
-        if (!self.videoSegments) self.videoSegments = [NSMutableArray array];
-        [self.videoSegments addObject:outputFileURL];
-        axs_yincamera_log(@"[video] 分段已保留（共 %lu 段），等待中断结束后续录",
+        // 录像期望仍在 → 系统打断导致的自动收尾：保留分段，等中断结束续录，不拆会话。
+        axs_yincamera_log(@"[video] 中断自动收尾，已保留 %lu 个有效分段，等待续录",
             (unsigned long)self.videoSegments.count);
-        return;  // 不拆会话：续录还要用
+        return;
     }
-    [self.videoSegments addObject:outputFileURL];
+
+    // 用户主动停止（isVideoRecording 已在 innerStopVideo 置 NO）→ 统一收尾。
     dispatch_async(self.sessionQueue, ^{
         [self axs_yincamera_finalizeVideoSegments];
     });
 }
 
-// v13：收尾——单段直接入库；多段用 AVMutableComposition 直通合并后再入库
-// （对标 SneakyCam 的 mergeVideoSegments：Passthrough 不重编码、无损拼接）。
+// 收尾：单段直接入库；多段（仅中断续录产生）用 AVMutableComposition 直通合并后入库。
+// v5.5 修复要点：
+//  1) segments 已在 delegate 去重，这里再过滤“存在且非空”的有效段；
+//  2) 合并输出到 NSTemporaryDirectory 下的独立临时文件，绝不能与输入段同路径
+//     （旧版输出路径==输入路径，AVAssetExportSession 无法覆盖正在读取的文件，status=4）；
+//  3) 合并成功后再 move 到 /var/mobile/Media/Camera 的唯一最终文件名；
+//  4) 任何情况下都不提前删除源分段——相册保存是异步的，旧版“先删后存”导致
+//     PHPhotosError 3303（资源已不存在）。原始分段保留在目录，便于 Filza 查找。
 - (void)axs_yincamera_finalizeVideoSegments {
-    NSArray<NSURL *> *segments = self.videoSegments ?: @[];
-    self.videoSegments = nil;
-    NSURL *first = segments.firstObject;
+    if (self.videoFinalizing) {
+        axs_yincamera_log(@"[video] 收尾已在进行，忽略重复调用");
+        return;
+    }
+    self.videoFinalizing = YES;
 
-    if (segments.count <= 1) {
-        if (first) {
-            axs_yincamera_log(@"[video] 单段收尾: %@", first.path);
-            [self axs_yincamera_saveVideoToLibrary:first];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSURL *> *valid = [NSMutableArray array];
+    for (NSURL *u in (self.videoSegments ?: @[])) {
+        NSDictionary *a = [fm attributesOfItemAtPath:u.path error:nil];
+        if (a && [a fileSize] > 0) {
+            [valid addObject:u];
+        } else {
+            axs_yincamera_log(@"[video] 丢弃无效/空分段: %@", u.path);
         }
+    }
+    self.videoSegments = nil;
+    self.currentSegmentURL = nil;
+
+    if (valid.count == 0) {
+        axs_yincamera_log(@"[video] ✘ 没有任何有效录像分段可保存（可能录制被系统完全打断）");
+        self.videoFinalizing = NO;
         [self axs_yincamera_teardownSession];
         return;
     }
 
-    axs_yincamera_log(@"[video] 开始合并 %lu 个分段（直通、不重编码）",
-        (unsigned long)segments.count);
+    // 单段：这是最常见的正常录像路径，直接保存，不做任何合并（避免自合并失败）。
+    if (valid.count == 1) {
+        NSURL *finalURL = valid.firstObject;
+        axs_yincamera_chownToMobile(finalURL.path);
+        NSDictionary *a = [fm attributesOfItemAtPath:finalURL.path error:nil];
+        axs_yincamera_log(@"[video] ✔ 单段录像完成: %@ (%llu bytes)，开始保存到相册/文件",
+            finalURL.path, (unsigned long long)[a fileSize]);
+        self.currentVideoURL = finalURL;
+        [self axs_yincamera_saveVideoToLibrary:finalURL];
+        self.videoFinalizing = NO;
+        [self axs_yincamera_teardownSession];
+        return;
+    }
+
+    // 多段：仅中断续录才会走到。直通合并（不重编码、无损拼接）。
+    axs_yincamera_log(@"[video] 开始合并 %lu 个有效分段（直通、不重编码）", (unsigned long)valid.count);
     AVMutableComposition *composition = [AVMutableComposition composition];
     for (NSString *mediaType in @[AVMediaTypeVideo, AVMediaTypeAudio]) {
         AVMutableCompositionTrack *track =
@@ -951,7 +1240,7 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
                                      preferredTrackID:kCMPersistentTrackID_Invalid];
         if (!track) continue;
         CMTime cursor = kCMTimeZero;
-        for (NSURL *seg in segments) {
+        for (NSURL *seg in valid) {
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:seg options:nil];
             NSArray<AVAssetTrack *> *assetTracks = [asset tracksWithMediaType:mediaType];
             if (assetTracks.count == 0) continue;
@@ -968,37 +1257,57 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
         }
     }
 
-    NSURL *mergedURL = [self axs_yincamera_outputURLForType:@"video" ext:@"mov"];
+    // 独立临时输出路径：与所有输入段不同，避免导出时读写同一文件。
+    NSString *tmpDir = NSTemporaryDirectory();
+    NSString *tmpName = [NSString stringWithFormat:@"YC-merge-%@.mov", NSUUID.UUID.UUIDString];
+    NSURL *tmpURL = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:tmpName]];
+    // 最终产物路径（唯一文件名，带毫秒时间戳）。
+    NSURL *finalURL = [self axs_yincamera_outputURLForType:@"video" ext:@"mov"];
+
     AVAssetExportSession *exporter =
         [AVAssetExportSession exportSessionWithAsset:composition
                                           presetName:AVAssetExportPresetPassthrough];
     if (!exporter) {
-        axs_yincamera_log(@"[video] ✘ 创建导出会话失败，降级保存首段");
-        [self axs_yincamera_saveVideoToLibrary:first];
+        axs_yincamera_log(@"[video] ✘ 创建导出会话失败，降级保存首个有效分段（不删除任何源文件）");
+        [self axs_yincamera_saveVideoToLibrary:valid.firstObject];
+        self.videoFinalizing = NO;
         [self axs_yincamera_teardownSession];
         return;
     }
-    exporter.outputURL = mergedURL;
+    exporter.outputURL = tmpURL;
     exporter.outputFileType = AVFileTypeQuickTimeMovie;
+    exporter.shouldOptimizeForNetworkUse = NO;
     __weak typeof(self) weakSelf = self;
     [exporter exportAsynchronouslyWithCompletionHandler:^{
         __strong typeof(weakSelf) self = weakSelf;
         dispatch_async(self.sessionQueue, ^{
-            if (exporter.status == AVAssetExportSessionStatusCompleted) {
-                axs_yincamera_chownToMobile(mergedURL.path);
-                axs_yincamera_log(@"[video] ✔ 分段合并完成: %@ (%lu bytes)",
-                    mergedURL.path, (unsigned long)[[NSFileManager defaultManager]
-                        attributesOfItemAtPath:mergedURL.path error:nil].fileSize);
-                [self axs_yincamera_saveVideoToLibrary:mergedURL];
+            NSFileManager *fm2 = [NSFileManager defaultManager];
+            if (exporter.status == AVAssetExportSessionStatusCompleted &&
+                [fm2 fileExistsAtPath:tmpURL.path]) {
+                NSError *moveError = nil;
+                // 若最终路径已存在（极小概率同毫秒），先移除再移动。
+                if ([fm2 fileExistsAtPath:finalURL.path]) [fm2 removeItemAtURL:finalURL error:nil];
+                BOOL moved = [fm2 moveItemAtURL:tmpURL toURL:finalURL error:&moveError];
+                if (moved) {
+                    axs_yincamera_chownToMobile(finalURL.path);
+                    NSDictionary *a = [fm2 attributesOfItemAtPath:finalURL.path error:nil];
+                    axs_yincamera_log(@"[video] ✔ 多段合并完成: %@ (%llu bytes)",
+                        finalURL.path, (unsigned long long)[a fileSize]);
+                    self.currentVideoURL = finalURL;
+                    [self axs_yincamera_saveVideoToLibrary:finalURL];
+                } else {
+                    axs_yincamera_log(@"[video] ✘ 合并成功但移动到最终目录失败: %@，改用临时文件入库",
+                        moveError.localizedDescription);
+                    [self axs_yincamera_saveVideoToLibrary:tmpURL];
+                }
             } else {
-                axs_yincamera_log(@"[video] ✘ 分段合并失败 status=%ld error=%@，降级保存首段",
+                axs_yincamera_log(@"[video] ✘ 分段合并失败 status=%ld error=%@，降级保存首个有效分段（保留全部源文件）",
                     (long)exporter.status, exporter.error.localizedDescription);
-                [self axs_yincamera_saveVideoToLibrary:first];
+                [self axs_yincamera_saveVideoToLibrary:valid.firstObject];
             }
-            NSFileManager *fm = [NSFileManager defaultManager];
-            for (NSURL *seg in segments) {
-                [fm removeItemAtURL:seg error:nil];
-            }
+            // 仅清理临时合并文件；原始分段一律保留，避免异步相册保存竞态与用户数据丢失。
+            [fm2 removeItemAtURL:tmpURL error:nil];
+            self.videoFinalizing = NO;
             [self axs_yincamera_teardownSession];
         });
     }];
