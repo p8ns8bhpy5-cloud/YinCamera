@@ -3,12 +3,27 @@
 #import "AxsYinCameraRecorder.h"
 #import "AxsYinCameraTrace.h"
 #import "AxsYinCameraCommon.h"
+#import <mach/mach_time.h>
 
-// 双击判定窗口（秒）：两次同方向按下落在该窗口内即触发。
-static const NSTimeInterval kDoubleTapWindow = 0.40;
-// 去重窗口（秒）：SBVolumeHardwareButtonActions 与 SpringBoard 候选表两套 hook
-// 可能对同一次物理按键都上报，窗口内同方向事件只认第一次，避免触发两次。
+// 双击判定窗口（秒）：对齐同机实测可用的 SneakyCam（反汇编其 0x8fa8 判定函数，
+// 最大双击间隔常量 0.65s；其内部另有 0.055/0.07s 的最小间隔过滤抖动）。
+// 取 0.65s 比旧版 0.40s 更宽松，快速双击更容易被识别，避免“按快了没反应”。
+static const NSTimeInterval kDoubleTapWindow = 0.65;
+// 最小间隔（秒）：两次按下短于该值视为抖动/重复上报，忽略。
+static const NSTimeInterval kMinPressGap = 0.055;
+// 去重窗口（秒）：SBVolumeHardwareButtonActions / SBVolumeControl / VolumeControl
+// 三套 hook 可能对同一次物理按键都上报，窗口内同方向事件只认第一次，避免触发两次。
 static const NSTimeInterval kDedupWindow = 0.15;
+
+// 单调时钟（mach_absolute_time 换算成秒），不受用户改时间/休眠影响，
+// 比 NSDate 墙钟更适合做按键间隔判定（SneakyCam 同样使用 systemUptime）。
+static NSTimeInterval axs_yincamera_uptime(void) {
+    static mach_timebase_info_data_t tb;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&tb); });
+    uint64_t t = mach_absolute_time();
+    return (NSTimeInterval)t * (NSTimeInterval)tb.numer / (NSTimeInterval)tb.denom / 1e9;
+}
 
 @interface AxsYinCameraGestureHandler ()
 @property (nonatomic, strong) dispatch_queue_t queue;
@@ -74,16 +89,20 @@ static const NSTimeInterval kDedupWindow = 0.15;
 - (void)axs_yincamera_pressVolumeUp {
     dispatch_async(self.queue, ^{
         if (![self axs_yincamera_volumeEnabled]) return;
-        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        NSTimeInterval now = axs_yincamera_uptime();
+        // 三套 hook 可能对同一次物理按键重复上报，短窗口去重。
         if (now - self.lastUpEvent < kDedupWindow) return;
         self.lastUpEvent = now;
 
         NSString *action = [self axs_yincamera_actionForUp:YES];
         if ([action isEqualToString:@"none"]) return;
 
-        if (now - self.lastUpPress <= kDoubleTapWindow) {
+        NSTimeInterval gap = now - self.lastUpPress;
+        if (self.lastUpPress > 0 && gap >= kMinPressGap && gap <= kDoubleTapWindow) {
             self.lastUpPress = 0;
             [self axs_yincamera_fireAction:action];
+        } else if (gap < kMinPressGap) {
+            // 抖动：不刷新首次时间，避免把抖动当成第一次。
         } else {
             self.lastUpPress = now;
         }
@@ -93,16 +112,19 @@ static const NSTimeInterval kDedupWindow = 0.15;
 - (void)axs_yincamera_pressVolumeDown {
     dispatch_async(self.queue, ^{
         if (![self axs_yincamera_volumeEnabled]) return;
-        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        NSTimeInterval now = axs_yincamera_uptime();
         if (now - self.lastDownEvent < kDedupWindow) return;
         self.lastDownEvent = now;
 
         NSString *action = [self axs_yincamera_actionForUp:NO];
         if ([action isEqualToString:@"none"]) return;
 
-        if (now - self.lastDownPress <= kDoubleTapWindow) {
+        NSTimeInterval gap = now - self.lastDownPress;
+        if (self.lastDownPress > 0 && gap >= kMinPressGap && gap <= kDoubleTapWindow) {
             self.lastDownPress = 0;
             [self axs_yincamera_fireAction:action];
+        } else if (gap < kMinPressGap) {
+            // 抖动：忽略。
         } else {
             self.lastDownPress = now;
         }

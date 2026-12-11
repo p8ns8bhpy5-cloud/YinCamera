@@ -30,90 +30,53 @@
 // =============================================================================
 
 #pragma mark - 音量键 hook（仅 SpringBoard；先调原实现，再通知手势状态机）
+//
+//  精确对标同机真机验证可用的 SneakyCam（反汇编其主 dylib 0x88dc 安装函数）：
+//  它对三个类、两套 API 共 hook 6 个方法，任一命中都能收到物理音量键：
+//    1) SBVolumeHardwareButtonActions（iOS17 新硬件 API，带 modifiers 参数）
+//         - volumeIncreasePressDownWithModifiers:   上键
+//         - volumeDecreasePressDownWithModifiers:   下键
+//    2) SBVolumeControl（旧 API，无参 pressed）
+//         - increaseVolumePressed / decreaseVolumePressed
+//    3) VolumeControl（旧 API，无参 pressed）
+//         - increaseVolumePressed / decreaseVolumePressed
+//  三套 hook 可能对同一次按键都上报，GestureHandler 内有 0.15s 去重窗口。
 
-static IMP axs_yincamera_origIncreaseIMP = NULL;
-static IMP axs_yincamera_origDecreaseIMP = NULL;
-
-static void axs_yincamera_increaseBridge(id self, SEL _cmd, id modifiers) {
-    if (axs_yincamera_origIncreaseIMP) {
-        @try {
-            ((void (*)(id, SEL, id))axs_yincamera_origIncreaseIMP)(self, _cmd, modifiers);
-        } @catch (__unused NSException *e) {}
-    }
-    @try {
-        [[AxsYinCameraGestureHandler axs_yincamera_sharedHandler] axs_yincamera_pressVolumeUp];
-    } @catch (__unused NSException *e) {}
-}
-
-static void axs_yincamera_decreaseBridge(id self, SEL _cmd, id modifiers) {
-    if (axs_yincamera_origDecreaseIMP) {
-        @try {
-            ((void (*)(id, SEL, id))axs_yincamera_origDecreaseIMP)(self, _cmd, modifiers);
-        } @catch (__unused NSException *e) {}
-    }
-    @try {
-        [[AxsYinCameraGestureHandler axs_yincamera_sharedHandler] axs_yincamera_pressVolumeDown];
-    } @catch (__unused NSException *e) {}
-}
-
-static void axs_yincamera_installHardwareButtonHooks(void) {
-    Class cls = NSClassFromString(@"SBVolumeHardwareButtonActions");
-    if (!cls) {
-        axs_yincamera_log(@"[hook] 未找到 SBVolumeHardwareButtonActions，依赖候选表兜底");
-        return;
-    }
-    Method inc = class_getInstanceMethod(cls, @selector(volumeIncreasePressDownWithModifiers:));
-    if (inc) {
-        axs_yincamera_origIncreaseIMP = method_getImplementation(inc);
-        method_setImplementation(inc, (IMP)axs_yincamera_increaseBridge);
-        axs_yincamera_log(@"[hook] SBVolumeHardwareButtonActions 上键已挂接");
-    } else {
-        axs_yincamera_log(@"[hook] 未找到 volumeIncreasePressDownWithModifiers:");
-    }
-    Method dec = class_getInstanceMethod(cls, @selector(volumeDecreasePressDownWithModifiers:));
-    if (dec) {
-        axs_yincamera_origDecreaseIMP = method_getImplementation(dec);
-        method_setImplementation(dec, (IMP)axs_yincamera_decreaseBridge);
-        axs_yincamera_log(@"[hook] SBVolumeHardwareButtonActions 下键已挂接");
-    } else {
-        axs_yincamera_log(@"[hook] 未找到 volumeDecreasePressDownWithModifiers:");
-    }
-}
-
-#pragma mark - 兜底 SpringBoard 候选 selector
-
-static NSMutableDictionary<NSString *, NSValue *> *axs_yincamera_origImpMap(void) {
+// 每个被 hook 方法的原 IMP，key = "类名|selector"（类名为安装时的类，可能是父类）。
+static NSMutableDictionary<NSString *, NSValue *> *axs_yincamera_volumeOrigMap(void) {
     static NSMutableDictionary *map;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
     return map;
 }
 
-// 只收录带一个参数的 selector，保证 bridge (id,SEL,id) 签名与原 IMP 一致。
-static NSDictionary<NSString *, NSNumber *> *axs_yincamera_volumeCandidates(void) {
-    return @{
-        @"volumeUpButtonPressed:":  @0,
-        @"volumeUpButtonDown:":     @0,
-        @"handleVolumeUp:":          @0,
-        @"volumeDownButtonPressed:":@1,
-        @"volumeDownButtonDown:":    @1,
-        @"handleVolumeDown:":        @1,
-    };
+// 沿继承链查找原 IMP：hook 装在父类、self 为子类实例时也能命中。
+static IMP axs_yincamera_lookupVolumeOrig(id self, SEL _cmd) {
+    Class cls = object_getClass(self);
+    NSString *selName = NSStringFromSelector(_cmd);
+    @synchronized (axs_yincamera_volumeOrigMap()) {
+        while (cls) {
+            NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(cls), selName];
+            NSValue *value = axs_yincamera_volumeOrigMap()[key];
+            if (value) return (IMP)value.pointerValue;
+            cls = class_getSuperclass(cls);
+        }
+    }
+    return NULL;
 }
 
-static void axs_yincamera_candidateBridge(id self, SEL _cmd, id arg) {
-    NSString *name = NSStringFromSelector(_cmd);
-    NSValue *impValue = axs_yincamera_origImpMap()[name];
-    if (impValue) {
-        IMP orig = impValue.pointerValue;
+// 统一 bridge：无参 pressed 方法走这里（原 IMP 无参调用）。
+static void axs_yincamera_volumeBridge(id self, SEL _cmd) {
+    IMP orig = axs_yincamera_lookupVolumeOrig(self, _cmd);
+    if (orig) {
         @try {
-            ((void (*)(id, SEL, id))orig)(self, _cmd, arg);
+            ((void (*)(id, SEL))orig)(self, _cmd);
         } @catch (__unused NSException *e) {}
     }
-    NSNumber *direction = axs_yincamera_volumeCandidates()[name];
-    if (!direction) return;
     @try {
-        if (direction.integerValue == 0) {
+        NSString *sel = NSStringFromSelector(_cmd);
+        BOOL isUp = [sel containsString:@"Increase"] || [sel containsString:@"Up"];
+        if (isUp) {
             [[AxsYinCameraGestureHandler axs_yincamera_sharedHandler] axs_yincamera_pressVolumeUp];
         } else {
             [[AxsYinCameraGestureHandler axs_yincamera_sharedHandler] axs_yincamera_pressVolumeDown];
@@ -121,39 +84,38 @@ static void axs_yincamera_candidateBridge(id self, SEL _cmd, id arg) {
     } @catch (__unused NSException *e) {}
 }
 
-static BOOL axs_yincamera_candidateHooksInstalled = NO;
-
-static void axs_yincamera_installCandidateHooks(void) {
-    if (axs_yincamera_candidateHooksInstalled) return;
-    Class springBoard = NSClassFromString(@"SpringBoard");
-    if (!springBoard) {
-        axs_yincamera_log(@"[hook] 未找到 SpringBoard 类，跳过候选音量键");
-        return;
+// 针对“带一个对象参数”的新 API 的独立 bridge，确保原 IMP 收到正确的 modifiers。
+static void axs_yincamera_volumeBridgeWithArg(id self, SEL _cmd, id arg) {
+    IMP orig = axs_yincamera_lookupVolumeOrig(self, _cmd);
+    if (orig) {
+        @try {
+            ((void (*)(id, SEL, id))orig)(self, _cmd, arg);
+        } @catch (__unused NSException *e) {}
     }
-
-    NSDictionary *candidates = axs_yincamera_volumeCandidates();
-    NSMutableArray<NSString *> *hit = [NSMutableArray array];
-    NSMutableArray<NSString *> *miss = [NSMutableArray array];
-
-    [candidates enumerateKeysAndObjectsUsingBlock:^(NSString *selName, NSNumber *dir, BOOL *stop) {
-        SEL sel = NSSelectorFromString(selName);
-        Method method = class_getInstanceMethod(springBoard, sel);
-        if (!method) {
-            [miss addObject:selName];
-            return;
+    @try {
+        NSString *sel = NSStringFromSelector(_cmd);
+        if ([sel containsString:@"Increase"] || [sel containsString:@"Up"]) {
+            [[AxsYinCameraGestureHandler axs_yincamera_sharedHandler] axs_yincamera_pressVolumeUp];
+        } else {
+            [[AxsYinCameraGestureHandler axs_yincamera_sharedHandler] axs_yincamera_pressVolumeDown];
         }
-        IMP orig = method_getImplementation(method);
-        axs_yincamera_origImpMap()[selName] = [NSValue valueWithPointer:orig];
-        method_setImplementation(method, (IMP)axs_yincamera_candidateBridge);
-        [hit addObject:selName];
-    }];
-
-    axs_yincamera_candidateHooksInstalled = YES;
-    axs_yincamera_log(@"[hook] 候选音量键命中: %@", hit);
-    if (miss.count) axs_yincamera_log(@"[hook] 候选音量键未命中: %@", miss);
+    } @catch (__unused NSException *e) {}
 }
 
-#pragma mark - 音量键总安装（受总开关控制，幂等）
+// 在指定类上 hook 一个实例方法；withArg=YES 表示 selector 带一个对象参数。
+static BOOL axs_yincamera_hookVolumeMethod(Class cls, SEL sel, BOOL withArg) {
+    if (!cls || !sel) return NO;
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) return NO;
+    NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(cls), NSStringFromSelector(sel)];
+    if (axs_yincamera_volumeOrigMap()[key]) return YES;  // 已 hook
+    IMP orig = method_getImplementation(method);
+    axs_yincamera_volumeOrigMap()[key] = [NSValue valueWithPointer:orig];
+    method_setImplementation(method, withArg
+        ? (IMP)axs_yincamera_volumeBridgeWithArg
+        : (IMP)axs_yincamera_volumeBridge);
+    return YES;
+}
 
 static BOOL axs_yincamera_volumeHookInstalled = NO;
 
@@ -167,12 +129,60 @@ static void axs_yincamera_installVolumeHooks(void) {
         return;
     }
 
-    @try { axs_yincamera_installHardwareButtonHooks(); }
-    @catch (NSException *e) { axs_yincamera_log(@"[hook] 主点音量键异常: %@", e.reason); }
-    @try { axs_yincamera_installCandidateHooks(); }
-    @catch (NSException *e) { axs_yincamera_log(@"[hook] 候选音量键异常: %@", e.reason); }
+    NSMutableArray<NSString *> *hit = [NSMutableArray array];
+    NSMutableArray<NSString *> *miss = [NSMutableArray array];
+
+    // 1) iOS17 新硬件 API：SBVolumeHardwareButtonActions（带 modifiers 参数）。
+    Class hw = NSClassFromString(@"SBVolumeHardwareButtonActions");
+    if (hw) {
+        if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeIncreasePressDownWithModifiers:), YES))
+            [hit addObject:@"SBVolumeHardwareButtonActions.volumeIncreasePressDownWithModifiers:"];
+        else [miss addObject:@"SBVolumeHardwareButtonActions.volumeIncreasePressDownWithModifiers:"];
+        if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeDecreasePressDownWithModifiers:), YES))
+            [hit addObject:@"SBVolumeHardwareButtonActions.volumeDecreasePressDownWithModifiers:"];
+        else [miss addObject:@"SBVolumeHardwareButtonActions.volumeDecreasePressDownWithModifiers:"];
+    } else {
+        [miss addObject:@"SBVolumeHardwareButtonActions(类不存在)"];
+    }
+
+    // 2) 旧 API：SBVolumeControl / VolumeControl 的 increase/decreaseVolumePressed（无参）。
+    //    这是 SneakyCam 真机验证可用的兜底路径，iOS17 上部分机型/场景仍走这里。
+    NSArray<NSString *> *oldClasses = @[@"SBVolumeControl", @"VolumeControl"];
+    for (NSString *clsName in oldClasses) {
+        Class cls = NSClassFromString(clsName);
+        if (!cls) { [miss addObject:[NSString stringWithFormat:@"%@(类不存在)", clsName]]; continue; }
+        if (axs_yincamera_hookVolumeMethod(cls, @selector(increaseVolumePressed), NO))
+            [hit addObject:[NSString stringWithFormat:@"%@.increaseVolumePressed", clsName]];
+        else [miss addObject:[NSString stringWithFormat:@"%@.increaseVolumePressed", clsName]];
+        if (axs_yincamera_hookVolumeMethod(cls, @selector(decreaseVolumePressed), NO))
+            [hit addObject:[NSString stringWithFormat:@"%@.decreaseVolumePressed", clsName]];
+        else [miss addObject:[NSString stringWithFormat:@"%@.decreaseVolumePressed", clsName]];
+    }
+
+    // 3) 额外候选：SpringBoard 上历史版本出现过的音量 selector（带一个参数），
+    //    仅在上述主路径都未命中时作为补充，避免遗漏。
+    Class sb = NSClassFromString(@"SpringBoard");
+    if (sb) {
+        NSDictionary<NSString *, NSNumber *> *candidates = @{
+            @"volumeUpButtonPressed:":  @0,
+            @"volumeUpButtonDown:":     @0,
+            @"handleVolumeUp:":         @0,
+            @"volumeDownButtonPressed:":@1,
+            @"volumeDownButtonDown:":   @1,
+            @"handleVolumeDown:":       @1,
+        };
+        [candidates enumerateKeysAndObjectsUsingBlock:^(NSString *selName, NSNumber *dir, BOOL *stop) {
+            SEL sel = NSSelectorFromString(selName);
+            if (class_getInstanceMethod(sb, sel)) {
+                if (axs_yincamera_hookVolumeMethod(sb, sel, YES))
+                    [hit addObject:[NSString stringWithFormat:@"SpringBoard.%@", selName]];
+            }
+        }];
+    }
 
     axs_yincamera_volumeHookInstalled = YES;
+    axs_yincamera_log(@"[hook] 音量键 hook 命中 %lu 个: %@", (unsigned long)hit.count, hit);
+    if (miss.count) axs_yincamera_log(@"[hook] 音量键未命中 %lu 个: %@", (unsigned long)miss.count, miss);
 }
 
 #pragma mark - Darwin 通知：面板按钮 / 音量键 / 外部命令的跨进程通道

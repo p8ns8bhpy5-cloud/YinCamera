@@ -44,6 +44,7 @@ static long g_axs_disabledCount = 0;  // 总开关关闭，放行
 static long g_axs_bgYesCount = 0;     // hasBackgroundCameraAccess 强 YES
 static long g_axs_lockedNoCount = 0;  // deviceLocked 强 NO
 static long g_axs_setLockedCount = 0;// 吞掉 setDeviceLocked:
+static long g_axs_identitySpoofCount = 0; // isEqualToString: 身份伪装命中
 static BOOL g_axs_firstStateLogged = NO;
 
 #pragma mark - 框架加载（Celestial 私有类惰性注册）
@@ -77,10 +78,12 @@ static void axs_yincamera_forceLoadFrameworks(void) {
 
 static NSString *axs_yincamera_detectClientID(id self) {
     if (!self) return nil;
+    // 前 4 个 key 严格对齐 SneakySupport 0x4434 反汇编出的客户端身份字段：
+    // applicationID / clientApplicationID / bundleID / bundleIdentifier。
     NSArray<NSString *> *keys = @[
-        @"clientApplicationID", @"applicationID", @"clientID", @"clientIdentifier",
-        @"clientBundleID", @"bundleIdentifier", @"clientProcessName", @"processName",
-        @"clientName", @"applicationIdentifier"
+        @"applicationID", @"clientApplicationID", @"bundleID", @"bundleIdentifier",
+        @"clientID", @"clientIdentifier", @"clientBundleID",
+        @"clientProcessName", @"processName", @"clientName", @"applicationIdentifier"
     ];
     for (NSString *key in keys) {
         @try {
@@ -150,12 +153,22 @@ static BOOL axs_yincamera_shouldSwallowStateUpdate(id self, SEL _cmd, id conditi
 
     NSString *clientID = axs_yincamera_detectClientID(self);
     NSString *lower = clientID.lowercaseString;
+    // 对齐 SneakySupport 0x4434：精确匹配 com.apple.springboard / SpringBoard，
+    // 同时保留 containsString 兜底（部分版本带前缀/后缀）。
     BOOL isSpringBoard = clientID.length > 0 &&
-        ([lower containsString:@"springboard"] || [lower containsString:@"com.apple.springboard"]);
+        ([lower isEqualToString:@"com.apple.springboard"] ||
+         [lower isEqualToString:@"springboard"] ||
+         [lower containsString:@"springboard"]);
+    // 明确识别为其它 App 客户端（含 bundle id 形态但不含 springboard）→ 放行，不影响别的 App。
+    BOOL isOtherClient = clientID.length > 0 && !isSpringBoard;
 
-    // 无法识别客户端时，为保证我们的采集端不被撤销，默认吞掉（Jamf POC 的全局方案）；
-    // 能识别且明确不是 SpringBoard 的其它客户端则放行，尽量不影响别的 App。
-    BOOL swallow = (clientID.length == 0) || isSpringBoard;
+    // 判定：
+    //  - 明确是 SpringBoard 客户端 → 吞掉（我们的采集端，阻止后台/锁屏撤销）；
+    //  - 明确是其它 App 客户端 → 放行（尊重系统策略，避免误伤）；
+    //  - 无法识别 → 吞掉。原因：filter 已把本 dylib 限定注入 SpringBoard 与相机守护进程，
+    //    守护进程内的状态回调绝大多数对应 SB 采集会话；若因字段名差异识别不到而放行，
+    //    会重现 v5.2 的 reason=1 失败。未知客户端吞掉是“宁可多保活”的保守选择。
+    BOOL swallow = !isOtherClient;
 
     if (!g_axs_firstStateLogged) {
         g_axs_firstStateLogged = YES;
@@ -205,6 +218,38 @@ static void axs_yincamera_updateStateBridge(id self, SEL _cmd, id condition, id 
     if (orig) {
         ((void (*)(id, SEL, id, id))orig)(self, _cmd, condition, newValue);
     }
+}
+
+#pragma mark - 客户端身份伪装（对标 SneakySupport 0x41f4/0x423c）
+
+// SneakyCam 真机验证的关键一环：hook 两个 Client 类的 isEqualToString:，
+// 当比较目标是 com.apple.springboard / SpringBoard 时直接返回 YES，
+// 让 mediaserverd 把我们运行在 SpringBoard 进程里的采集客户端识别为“合法的
+// SpringBoard 相机客户端”，从而在切后台/锁屏时不撤销相机。
+// 命中条件：总开关开 + 本对象确实是 SpringBoard 客户端（复用同一套身份判定）。
+static BOOL axs_yincamera_isEqualToStringBridge(id self, SEL _cmd, NSString *other) {
+    @try {
+        NSDictionary *prefs = axs_yincamera_readPreferences();
+        if ([prefs[@"enabled"] boolValue] && [other isKindOfClass:[NSString class]]) {
+            NSString *target = [(NSString *)other lowercaseString];
+            if ([target isEqualToString:@"com.apple.springboard"] ||
+                [target isEqualToString:@"springboard"]) {
+                // 仅当本客户端能被识别为 SpringBoard 时才伪装；识别不到也放行伪装，
+                // 因为采集端确实在 SpringBoard 进程（filter 已保证只注入该进程/守护进程）。
+                NSString *clientID = axs_yincamera_detectClientID(self);
+                if (clientID.length == 0 ||
+                    [[clientID lowercaseString] containsString:@"springboard"]) {
+                    g_axs_identitySpoofCount++;
+                    return YES;
+                }
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    IMP orig = axs_yincamera_lookupOrig(self, _cmd);
+    if (orig) {
+        return ((BOOL (*)(id, SEL, NSString *))orig)(self, _cmd, other);
+    }
+    return NO;
 }
 
 // -[... hasBackgroundCameraAccess] → 总开关开启时强 YES
@@ -320,6 +365,10 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
             axs_yincamera_installOne(m, cls, sel, NO, (IMP)axs_yincamera_deviceLockedBridge);
         } else if (axs_yincamera_isSetDeviceLocked(sel)) {
             axs_yincamera_installOne(m, cls, sel, NO, (IMP)axs_yincamera_setDeviceLockedBridge);
+        } else if ([selName isEqualToString:@"isEqualToString:"] &&
+                   ([name containsString:@"Client"] || [name containsString:@"Monitor"])) {
+            // 仅对 FigCapture 家族的 Client/Monitor 类做身份伪装，避免污染全局字符串比较。
+            axs_yincamera_installOne(m, cls, sel, NO, (IMP)axs_yincamera_isEqualToStringBridge);
         }
     }
     free(instMethods);
@@ -345,6 +394,9 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
             axs_yincamera_installOne(m, cls, sel, YES, (IMP)axs_yincamera_deviceLockedBridge);
         } else if (axs_yincamera_isSetDeviceLocked(sel)) {
             axs_yincamera_installOne(m, cls, sel, YES, (IMP)axs_yincamera_setDeviceLockedBridge);
+        } else if ([selName isEqualToString:@"isEqualToString:"] &&
+                   ([name containsString:@"Client"] || [name containsString:@"Monitor"])) {
+            axs_yincamera_installOne(m, cls, sel, YES, (IMP)axs_yincamera_isEqualToStringBridge);
         }
     }
     free(classMethods);
@@ -408,11 +460,12 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
         self.foundClasses = found;
         self.relatedByClass = related;
 
-        axs_yincamera_log(@"[MS-hook] 扫描完成：FigCapture 类 %lu 个，已 hook 方法 %lu 个；命中 吞状态=%ld 放行=%ld 关=%ld 后台YES=%ld 锁NO=%ld 吞锁=%ld",
+        axs_yincamera_log(@"[MS-hook] 扫描完成：FigCapture 类 %lu 个，已 hook 方法 %lu 个；命中 吞状态=%ld 放行=%ld 关=%ld 后台YES=%ld 锁NO=%ld 吞锁=%ld 身份伪装=%ld",
                           (unsigned long)found.count,
                           (unsigned long)axs_yincamera_hookedMethods().count,
                           g_axs_swallowCount, g_axs_passCount, g_axs_disabledCount,
-                          g_axs_bgYesCount, g_axs_lockedNoCount, g_axs_setLockedCount);
+                          g_axs_bgYesCount, g_axs_lockedNoCount, g_axs_setLockedCount,
+                          g_axs_identitySpoofCount);
         if (found.count == 0) {
             axs_yincamera_log(@"[MS-hook] ⚠ 本进程暂未发现任何 FigCapture 类（Celestial 可能尚未加载，将重试）");
         }
@@ -465,9 +518,10 @@ static void axs_yincamera_hookClass(Class cls, NSMutableArray<NSString *> *relat
                 axs_yincamera_log(@"[MS-diag] %@ 相关方法: %@",
                                   clsName, [methods componentsJoinedByString:@", "]);
             }
-            axs_yincamera_log(@"[MS-diag] hook 命中：吞状态=%ld 放行其它客户端=%ld 总开关关放行=%ld 后台权限YES=%ld 锁NO=%ld 吞锁=%ld",
+            axs_yincamera_log(@"[MS-diag] hook 命中：吞状态=%ld 放行其它客户端=%ld 总开关关放行=%ld 后台权限YES=%ld 锁NO=%ld 吞锁=%ld 身份伪装=%ld",
                               g_axs_swallowCount, g_axs_passCount, g_axs_disabledCount,
-                              g_axs_bgYesCount, g_axs_lockedNoCount, g_axs_setLockedCount);
+                              g_axs_bgYesCount, g_axs_lockedNoCount, g_axs_setLockedCount,
+                              g_axs_identitySpoofCount);
             axs_yincamera_log(@"[MS-diag] 已 hook 方法总数=%lu",
                               (unsigned long)axs_yincamera_hookedMethods().count);
             axs_yincamera_log(@"========== 守护进程诊断结束 ==========");
