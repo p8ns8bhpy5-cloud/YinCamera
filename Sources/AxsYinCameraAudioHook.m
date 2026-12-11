@@ -151,13 +151,13 @@ void axs_yincamera_playVibration(void) {
     } @catch (__unused NSException *e) {}
 }
 
-BOOL axs_yincamera_playSystemVibrationDirect(void) {
+BOOL axs_yincamera_playSystemSoundDirect(SystemSoundID sid) {
     // 确保拿到 AudioToolbox 真实实现（RTLD_NEXT 在 interpose 上下文由 dyld 特殊处理，
     // 返回被重绑定符号的原始实现）。
     axs_audio_ensureOrig();
     if (g_axs_origPlaySystemSound) {
         @try {
-            g_axs_origPlaySystemSound(4095);  // kSystemSoundID_Vibrate
+            g_axs_origPlaySystemSound(sid);
             return YES;
         } @catch (__unused NSException *e) {
             return NO;
@@ -165,9 +165,15 @@ BOOL axs_yincamera_playSystemVibrationDirect(void) {
     }
     // 兜底：直接走动态绑定（若 __interpose 未生效，这就是真实函数）。
     @try {
-        AudioServicesPlaySystemSound(4095);
+        AudioServicesPlaySystemSound(sid);
         return YES;
     } @catch (__unused NSException *e) {
         return NO;
     }
+}
+
+BOOL axs_yincamera_playSystemVibrationDirect(void) {
+    // v5.8.2：主用 1519（同机 SneakyCam 在 iOS17/SpringBoard 真机验证可触发振动），
+    // 旧版只用 4095(kSystemSoundID_Vibrate) 在部分 SpringBoard 场景不产生物理振动。
+    return axs_yincamera_playSystemSoundDirect(1519);
 }

@@ -297,6 +297,11 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
 @property (nonatomic, strong) NSURL *currentSegmentURL; // 当前正在录制的分段（delegate 回调时用于去重）
 @property (nonatomic, assign) BOOL videoFinalizing;      // 收尾/合并防重入
 @property (nonatomic, strong) AVCaptureSessionPreset forcedPreset; // 降级尝试时临时覆盖画质
+// v5.8.2：双击“录像中临时切换摄像头”的运行时状态（绝不写偏好 cameraPosition）。
+// sessionCameraPosition = 当前会话实际使用的摄像头(0后/1前)，每次开始录像时从偏好初始化；
+// pendingCameraSwitch = 本次 removeInput/addInput 导致旧分段收尾，delegate 回调里需立即续录。
+@property (nonatomic, assign) NSInteger sessionCameraPosition;
+@property (nonatomic, assign) BOOL pendingCameraSwitch;
 @end
 
 @implementation AxsYinCameraRecorder
@@ -634,6 +639,9 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
     }
     [session addInput:videoInput];
     self.videoInput = videoInput;
+    // 会话实际摄像头位置以偏好为初始值；录像中双击只临时翻转本字段，不回写偏好。
+    self.sessionCameraPosition = (position == AVCaptureDevicePositionFront) ? 1 : 0;
+    self.pendingCameraSwitch = NO;
 
     self.audioInput = nil;
     if (recordAudio) {
@@ -694,6 +702,8 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
     self.videoFinalizing = NO;
     self.videoSegments = nil;
     self.currentSegmentURL = nil;
+    self.pendingCameraSwitch = NO;
+    self.sessionCameraPosition = 0;
     self.tearingDown = NO;
     [self axs_yincamera_deactivateAudioSessionIfIdle];
 }
@@ -847,32 +857,38 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         axs_yincamera_log(@"[haptic] 跳过：hapticFeedback=NO");
         return;
     }
-    // v5.7.1：按用户要求去掉轻/中/重等级选择，统一使用“重”档，反馈更明确。
-    // 1) UIKit 重型触觉：必须在主线程触发；每次新建并强引用到属性，避免 generator 提前释放。
+    // v5.8.2：统一在【主线程】触发全部触觉。SpringBoard 主线程持有完整的 haptic engine
+    // 与音频服务连接；旧版在后台 sessionQueue 直接调 AudioServices、且 UIKit generator
+    // 每次新建后立即 impact（预热未完成），真机表现为“日志显示已调用但没有振动”。
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
-            UIImpactFeedbackGenerator *gen =
-                [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
-            self.feedbackGenerator = gen;
+            // 1) UIKit 重型触觉：复用长期 generator（首次在主线程创建并 prepare 预热），
+            //    避免每次新建导致第一次 impact 被系统丢弃。
+            UIImpactFeedbackGenerator *gen = self.feedbackGenerator;
+            if (!gen) {
+                gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+                self.feedbackGenerator = gen;
+            }
             [gen prepare];
             [gen impactOccurred];
+
+            // 2) 系统级振动（不依赖 UIWindow，SpringBoard 进程可靠）：
+            //    1519 为同机 SneakyCam 真机验证有效的振动 ID，直接走 AudioToolbox 原始实现，
+            //    绕过本 dylib 的 __interpose 重绑定。
+            BOOL ok1519 = axs_yincamera_playSystemSoundDirect(1519);
+
+            // 3) 0.08s 后补一次标准振动 4095(kSystemSoundID_Vibrate)，系统会合并为一次强反馈。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                axs_yincamera_playSystemSoundDirect(4095);
+            });
+
+            axs_yincamera_log(@"[haptic] 触发 强度=重 UIKit=已派发 系统振动1519=%@",
+                             ok1519 ? @"已调用" : @"失败");
         } @catch (NSException *e) {
-            axs_yincamera_log(@"[haptic] UIKit 触觉异常: %@", e.reason);
+            axs_yincamera_log(@"[haptic] 主线程触觉异常: %@", e.reason);
         }
     });
-
-    // 2) 系统级振动兜底：不依赖 UIWindow，SpringBoard 进程可靠；
-    //    直接走 AudioToolbox 原始实现，绕过本 dylib 的 __interpose 重绑定。
-    BOOL directOK = axs_yincamera_playSystemVibrationDirect();
-
-    // 3) 重档额外补一次系统振动，增强“重”的反馈感。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        axs_yincamera_playSystemVibrationDirect();
-    });
-
-    axs_yincamera_log(@"[haptic] 触发 强度=重 UIKit=已派发 系统振动=%@",
-                     directOK ? @"已调用" : @"失败");
 }
 
 - (void)axs_yincamera_broadcastState {
@@ -923,34 +939,36 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
     });
 }
 
-// 切换前后摄像头：翻转 cameraPosition 并持久化；会话运行中则热切换 videoInput
-// （beginConfiguration/removeInput/addInput/commitConfiguration），录像中也可切换。
+// 录像中临时切换前后摄像头（v5.8.2 语义修正）：
+//  - 只在“正在录像”时作用于当前 AVCaptureSession，热切换 videoInput；
+//  - 绝不写偏好 cameraPosition——设置面板里的摄像头选择始终是“下次开始录像”的默认值，
+//    双击切换只影响当前这一段录像，停止后下次开始仍按面板选择；
+//  - 基于会话实际位置 sessionCameraPosition 翻转，录像中反复双击可在前/后之间来回切；
+//  - removeInput 会让 MovieFileOutput 结束当前分段，delegate 回调里据 pendingCameraSwitch
+//    立即用新摄像头续录下一段，最终由分段合并成一个连续视频。
 - (void)axs_yincamera_switchCamera {
     dispatch_async(self.sessionQueue, ^{
         @try {
-            NSInteger cur = [self axs_yincamera_cfgInt:@"cameraPosition" def:0];
-            NSInteger next = (cur == 1) ? 0 : 1;
-            // 持久化到偏好（writePreference 内部原子写 + 镜像 NSUserDefaults + 广播变更）。
-            NSError *writeErr = nil;
-            if (!axs_yincamera_writePreference(@"cameraPosition", @(next), &writeErr)) {
-                axs_yincamera_log(@"[camera] 切换后写偏好失败: %@", writeErr.localizedDescription);
-            }
-            AVCaptureDevicePosition pos = (next == 1) ? AVCaptureDevicePositionFront
-                                                      : AVCaptureDevicePositionBack;
-            BOOL ultraWide = [self axs_yincamera_cfgBool:@"ultraWide" def:NO];
-            axs_yincamera_log(@"[camera] 切换摄像头 → %@（%ld→%ld，录像中=%d）",
-                              pos == AVCaptureDevicePositionFront ? @"前置" : @"后置",
-                              (long)cur, (long)next,
-                              (int)self.axs_yincamera_isVideoRecording);
-
+            BOOL recording = self.axs_yincamera_isVideoRecording;
             AVCaptureSession *session = self.session;
             AVCaptureDeviceInput *oldInput = self.videoInput;
-            if (!session || !oldInput) {
-                // 会话尚未搭建（空闲）：仅记住新位置，下次启动录像/拍照时按新位置搭建。
-                axs_yincamera_log(@"[camera] 当前无活动会话，已记住新位置，下次启动生效");
+
+            // 非录像中：不切换、不写偏好，仅给反馈。避免双击改动设置面板里的默认摄像头。
+            if (!recording || !session || !oldInput || !self.movieOutput) {
+                axs_yincamera_log(@"[camera] 双击切换仅在录像进行中生效（录像中=%d），不修改设置里的默认摄像头",
+                                  (int)recording);
                 [self axs_yincamera_fireHaptic];
                 return;
             }
+
+            NSInteger cur = self.sessionCameraPosition;
+            NSInteger next = (cur == 1) ? 0 : 1;
+            AVCaptureDevicePosition pos = (next == 1) ? AVCaptureDevicePositionFront
+                                                      : AVCaptureDevicePositionBack;
+            BOOL ultraWide = [self axs_yincamera_cfgBool:@"ultraWide" def:NO];
+            axs_yincamera_log(@"[camera] 录像中热切换 → %@（会话 %ld→%ld，仅当前录像，不写偏好）",
+                              pos == AVCaptureDevicePositionFront ? @"前置" : @"后置",
+                              (long)cur, (long)next);
 
             AVCaptureDevice *newDevice =
                 [self axs_yincamera_videoDeviceForPosition:pos ultraWide:ultraWide];
@@ -969,28 +987,81 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
                 return;
             }
 
+            // 标记“切换分段待续录”：旧分段在 delegate 回调里收尾后立即续录。
+            self.pendingCameraSwitch = YES;
+
             [session beginConfiguration];
             [session removeInput:oldInput];
             if ([session canAddInput:newInput]) {
                 [session addInput:newInput];
                 self.videoInput = newInput;
+                self.sessionCameraPosition = next;
                 [session commitConfiguration];
                 [self axs_yincamera_applyFrameRateToDevice:newDevice];
                 [self axs_yincamera_applyTorchToDevice:newDevice];
-                axs_yincamera_log(@"[camera] ✔ 热切换成功，当前=%@",
+                axs_yincamera_log(@"[camera] ✔ 热切换配置完成，当前=%@，旧分段收尾后立即续录",
                                   pos == AVCaptureDevicePositionFront ? @"前置" : @"后置");
             } else {
-                // 无法加入新输入：回滚旧输入，保证会话仍可用。
+                // 无法加入新输入：回滚旧输入，清除待续录标志，保证会话仍可用。
                 [session addInput:oldInput];
                 [session commitConfiguration];
+                self.pendingCameraSwitch = NO;
                 axs_yincamera_log(@"[camera] 无法加入新输入，已回滚到原摄像头");
             }
             [self axs_yincamera_fireHaptic];
         } @catch (NSException *e) {
+            self.pendingCameraSwitch = NO;
             axs_yincamera_log(@"[camera] 切换异常: %@", e.reason);
             [self axs_yincamera_fireHaptic];
         }
     });
+}
+
+// 摄像头热切换后，旧分段已在 delegate 收尾，立即用当前（新）摄像头续录下一段，
+// 让录像在切换前后保持连续（最终多段无损合并为一个文件）。
+- (void)axs_yincamera_continueRecordingAfterCameraSwitch {
+    if (!self.axs_yincamera_isVideoRecording || !self.session || !self.movieOutput) {
+        axs_yincamera_log(@"[camera] 切换续录条件不满足（录像中=%d），放弃续录",
+                          (int)self.axs_yincamera_isVideoRecording);
+        return;
+    }
+    if (self.movieOutput.isRecording) {
+        axs_yincamera_log(@"[camera] 切换后输出已在录制，无需重复续录");
+        return;
+    }
+    if (!self.session.isRunning) {
+        [self.session startRunning];
+    }
+    if (self.session.isRunning && self.movieOutput.connections.count > 0) {
+        NSURL *url = [self axs_yincamera_outputURLForType:@"video" ext:@"mov"];
+        self.currentSegmentURL = url;
+        [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
+        axs_yincamera_log(@"[camera] 切换后立即续录新分段（已完成 %lu 段，当前=%@）: %@",
+                          (unsigned long)self.videoSegments.count,
+                          self.sessionCameraPosition == 1 ? @"前置" : @"后置",
+                          url.path);
+        [self axs_yincamera_broadcastState];
+    } else {
+        // 新 input 到 movieOutput 的连接可能尚未就绪，0.15s 后在串行队列重试一次。
+        axs_yincamera_log(@"[camera] 切换后连接尚未就绪，0.15s 后重试续录");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                       self.sessionQueue, ^{
+            if (!self.axs_yincamera_isVideoRecording || !self.movieOutput) return;
+            if (self.movieOutput.isRecording) return;
+            if (!self.session.isRunning) [self.session startRunning];
+            if (self.session.isRunning && self.movieOutput.connections.count > 0) {
+                NSURL *url = [self axs_yincamera_outputURLForType:@"video" ext:@"mov"];
+                self.currentSegmentURL = url;
+                [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
+                axs_yincamera_log(@"[camera] 切换后重试续录成功（已完成 %lu 段，当前=%@）",
+                                  (unsigned long)self.videoSegments.count,
+                                  self.sessionCameraPosition == 1 ? @"前置" : @"后置");
+                [self axs_yincamera_broadcastState];
+            } else {
+                axs_yincamera_log(@"[camera] 切换后重试仍无连接，分段将在停止时合并收尾");
+            }
+        });
+    }
 }
 
 - (void)axs_yincamera_innerStartVideo {
@@ -1107,6 +1178,8 @@ static void axs_yincamera_applySilentShutter(AVCaptureDevice *device, BOOL enabl
         return;
     }
     self.axs_yincamera_isVideoRecording = NO;
+    // 用户主动停止：清除可能挂起的“切换续录”标志，避免延迟回调误续录。
+    self.pendingCameraSwitch = NO;
     [self axs_yincamera_disableTorchForDevice:self.videoInput.device];
 
     if (self.movieOutput.isRecording) {
@@ -1379,27 +1452,36 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
     unsigned long long fileSize = [attrs fileSize];
     axs_yincamera_log(@"[video] 文件已完成: %@ (%llu bytes)", outputFileURL.path, fileSize);
 
-    // 去重：同一 URL 不重复计入（旧版预填 + 回调 add 导致单段被当 2 段合并）。
-    if (!self.videoSegments) self.videoSegments = [NSMutableArray array];
-    BOOL already = NO;
-    for (NSURL *u in self.videoSegments) {
-        if ([u.path isEqualToString:outputFileURL.path]) { already = YES; break; }
-    }
-    if (!already && fileSize > 0) {
-        [self.videoSegments addObject:outputFileURL];
-    } else if (fileSize == 0) {
-        axs_yincamera_log(@"[video] ⚠ 跳过 0 字节分段: %@", outputFileURL.path);
-    }
-
-    if (self.axs_yincamera_isVideoRecording) {
-        // 录像期望仍在 → 系统打断导致的自动收尾：保留分段，等中断结束续录，不拆会话。
-        axs_yincamera_log(@"[video] 中断自动收尾，已保留 %lu 个有效分段，等待续录",
-            (unsigned long)self.videoSegments.count);
-        return;
-    }
-
-    // 用户主动停止（isVideoRecording 已在 innerStopVideo 置 NO）→ 统一收尾。
+    // 分段追加与“续录/等待/收尾”决策统一放到串行 sessionQueue，避免与
+    // start/stop/switch 跨线程竞态（delegate 默认在主队列回调）。
     dispatch_async(self.sessionQueue, ^{
+        // 去重：同一 URL 不重复计入（旧版预填 + 回调 add 导致单段被当 2 段合并）。
+        if (!self.videoSegments) self.videoSegments = [NSMutableArray array];
+        BOOL already = NO;
+        for (NSURL *u in self.videoSegments) {
+            if ([u.path isEqualToString:outputFileURL.path]) { already = YES; break; }
+        }
+        if (!already && fileSize > 0) {
+            [self.videoSegments addObject:outputFileURL];
+        } else if (fileSize == 0) {
+            axs_yincamera_log(@"[video] ⚠ 跳过 0 字节分段: %@", outputFileURL.path);
+        }
+
+        if (self.pendingCameraSwitch && self.axs_yincamera_isVideoRecording) {
+            // 摄像头热切换导致的分段结束：立即用新摄像头续录，保持连续录制。
+            self.pendingCameraSwitch = NO;
+            [self axs_yincamera_continueRecordingAfterCameraSwitch];
+            return;
+        }
+
+        if (self.axs_yincamera_isVideoRecording) {
+            // 录像期望仍在 → 系统打断导致的自动收尾：保留分段，等中断结束续录，不拆会话。
+            axs_yincamera_log(@"[video] 中断自动收尾，已保留 %lu 个有效分段，等待续录",
+                (unsigned long)self.videoSegments.count);
+            return;
+        }
+
+        // 用户主动停止（isVideoRecording 已在 innerStopVideo 置 NO）→ 统一收尾。
         [self axs_yincamera_finalizeVideoSegments];
     });
 }
@@ -1552,8 +1634,9 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
 - (void)axs_yincamera_innerRunDiagnostics {
     axs_yincamera_log(@"========== 诊断开始 ==========");
     axs_yincamera_log(@"[diag] enabled=%d", (int)[self axs_yincamera_cfgBool:@"enabled" def:NO]);
-    axs_yincamera_log(@"[diag] cameraPosition=%ld ultraWide=%d videoQuality=%ld videoFPS=%ld",
+    axs_yincamera_log(@"[diag] cameraPosition(面板默认)=%ld sessionCameraPosition(当前会话)=%ld ultraWide=%d videoQuality=%ld videoFPS=%ld",
         (long)[self axs_yincamera_cfgInt:@"cameraPosition" def:0],
+        (long)self.sessionCameraPosition,
         (int)[self axs_yincamera_cfgBool:@"ultraWide" def:NO],
         (long)[self axs_yincamera_cfgInt:@"videoQuality" def:0],
         (long)[self axs_yincamera_cfgInt:@"videoFPS" def:0]);
