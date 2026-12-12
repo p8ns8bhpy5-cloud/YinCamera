@@ -8,18 +8,37 @@
 //  录像时隐藏系统隐私指示器（iOS14+ 绿点=摄像头 / 橙点=麦克风）
 //
 //  iOS17 链路（依据 MTACS/iOS-17-Runtime-Headers 与 17.6.1 反汇编核对）：
-//    SBSensorActivityDataProvider（数据源，SpringBoard）
-//        ├─> SBRecordingIndicatorManager（状态栏/灵动岛/独立窗圆点）
-//        │      └─ _setIndicatorVisible:atLocation: → SBRecordingIndicatorViewController
-//        └─> SBControlCenterController → CCUISensorActivityDataProvider（控制中心顶部列表）
+//    SBSensorActivityDataProvider（核心数据源，SpringBoard）
+//        ├─> SBRecordingIndicatorManager（状态机：缓存归因集合、决定显隐）
+//        │      └─ _setIndicatorVisible:atLocation:
+//        │             ├─ 独立窗/灵动岛：SBRecordingIndicatorViewController
+//        │             └─ 状态栏：STUIStatusBarSensorActivityView（内部 portal
+//        │                        投影 SBRecordingIndicatorViewController 的视图）
+//        └─> SBControlCenterController → CCUISensorActivityDataProvider
+//                                          （控制中心顶部“相机/麦克风”列表的纯 UI 容器）
 //
-//  本模块三层防御，仅在“开关开启 且 正在录像”时干预，其余时刻原样透传：
-//    1) 数据源 getter：录像中返回空集合/nil，从源头让圆点与控制中心列表都无数据；
-//    2) CCUISensorActivityDataProvider getter：控制中心顶部“相机/麦克风”列表兜底；
-//    3) SBRecordingIndicatorManager / ViewController 可见性方法：强制 NO，视觉兜底。
+//  【v5.10.6 重要修正】
+//  v5.10.5 曾 hook SBSensorActivityDataProvider 的 getter 与 Manager 的
+//  setIndicatorVisible: 等状态方法。实测会污染 Manager 内部缓存的“上一次活跃
+//  集合”（a1[14]），导致 activityDidChange 的 isEqualToSet: 判定失效、状态机
+//  停滞：录像结束后再开相机绿点不恢复、关开关也不恢复，respring 后又因系统
+//  状态服务器残留归因而常亮。
 //
-//  纯 runtime method_setImplementation，不引用 MSHookMessageEx、不链接 substrate。
-//  所有 hook 安装与回调均 @try 容错，任何异常都退化为“不隐藏”，绝不影响 SpringBoard。
+//  本版改为【只在最终视觉层干预，绝不碰数据源与状态机】：
+//    1) SBRecordingIndicatorViewController.updateIndicatorVisibility:
+//       （系统自己在控制中心弹出时也是调它隐藏圆点，属安全视觉入口）
+//    2) STUIStatusBarSensorActivityView / _UIStatusBarSensorActivityView 的
+//       setHidden:（状态栏独立渲染路径兜底；用 class_addMethod 安全覆盖，
+//       避免方法继承自 UIView 时 method_setImplementation 误改全局 UIView）
+//    3) CCUISensorActivityDataProvider 的两个 getter（纯 UI 数据容器，不参与
+//       系统状态机，只影响控制中心顶部列表）
+//
+//  所有 hook 仅在“开关开启 且 正在录像”时把视觉结果强制为隐藏，其余时刻原样
+//  透传；系统状态机（数据源、Manager ivar、归因缓存）完全不被修改，因此录像
+//  结束 / 关闭开关后下一次相机状态变化即可自然恢复，无需 respring。
+//
+//  纯 runtime method_setImplementation / class_addMethod，不引用 MSHookMessageEx、
+//  不链接 substrate。所有安装与回调均 @try 容错，任何异常都退化为“不隐藏”。
 // =============================================================================
 
 #pragma mark - 抑制判定（开关 + 录像状态）
@@ -72,34 +91,64 @@ static IMP axs_yincamera_lookupIndicatorOrig(id self, SEL _cmd) {
     return NULL;
 }
 
+// 每个 hook 首次被实际调用时记录一次，便于真机日志确认命中的渲染路径（不刷屏）。
+static NSMutableSet<NSString *> *axs_yincamera_indicatorHitOnce(void) {
+    static NSMutableSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+
+static void axs_yincamera_indicatorNoteHit(NSString *tag) {
+    @synchronized (axs_yincamera_indicatorHitOnce()) {
+        if ([axs_yincamera_indicatorHitOnce() containsObject:tag]) return;
+        [axs_yincamera_indicatorHitOnce() addObject:tag];
+    }
+    axs_yincamera_log(@"[indicator] 运行时首次命中 %@（suppressed=%d）",
+                      tag, axs_yincamera_indicatorSuppressed());
+}
+
 #pragma mark - bridge
 
-// 对象 getter：录像中把“活跃传感器归因集合/最近归因对象”替换为空，不污染系统内部状态。
+// 纯 UI 数据容器 getter：录像中把控制中心列表的活跃集合/最近对象替换为空。
+// 仅用于 CCUISensorActivityDataProvider（不碰 SBSensorActivityDataProvider）。
 static id axs_yincamera_indicatorObjectGetterBridge(id self, SEL _cmd) {
     IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
     id real = orig ? ((id (*)(id, SEL))orig)(self, _cmd) : nil;
     if (axs_yincamera_indicatorSuppressed()) {
         NSString *sel = NSStringFromSelector(_cmd);
-        // “最近一个”是单个对象（SBSensorActivityAttribution / CCUISensorActivityData），返回 nil；
-        // 其余活跃集合 getter 返回空 NSSet。
         if ([sel containsString:@"mostRecent"]) return nil;
         return [NSSet set];
     }
     return real;
 }
 
-// 可见性 setter：录像中强制 visible=NO（覆盖状态栏聚合器/灵动岛/独立窗各位置）。
-static void axs_yincamera_indicatorVisibilityBridge(id self, SEL _cmd, BOOL visible) {
+// “可见性”语义 setter（updateIndicatorVisibility:）：参数 visible，录像中强制 NO。
+static void axs_yincamera_indicatorVisibleBridge(id self, SEL _cmd, BOOL visible) {
+    axs_yincamera_indicatorNoteHit([NSString stringWithFormat:@"%@.%@",
+                                    NSStringFromClass(object_getClass(self)),
+                                    NSStringFromSelector(_cmd)]);
     IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
     if (axs_yincamera_indicatorSuppressed()) visible = NO;
     if (orig) ((void (*)(id, SEL, BOOL))orig)(self, _cmd, visible);
 }
 
+// “隐藏”语义 setter（UIView setHidden:）：参数 hidden，录像中强制 YES。
+static void axs_yincamera_indicatorHiddenBridge(id self, SEL _cmd, BOOL hidden) {
+    axs_yincamera_indicatorNoteHit([NSString stringWithFormat:@"%@.%@",
+                                    NSStringFromClass(object_getClass(self)),
+                                    NSStringFromSelector(_cmd)]);
+    IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
+    if (axs_yincamera_indicatorSuppressed()) hidden = YES;
+    if (orig) ((void (*)(id, SEL, BOOL))orig)(self, _cmd, hidden);
+}
+
 #pragma mark - 目标清单与安装
 
 typedef NS_ENUM(NSInteger, AxsIndicatorHookKind) {
-    AxsIndicatorHookObjectGetter = 0,
-    AxsIndicatorHookVisibility = 1,
+    AxsIndicatorHookObjectGetter = 0,  // 返回空集合/nil
+    AxsIndicatorHookVisible = 1,        // visible 参数，强制 NO
+    AxsIndicatorHookHidden = 2,         // hidden 参数，强制 YES
 };
 
 static NSArray<NSDictionary *> *axs_yincamera_indicatorTargets(void) {
@@ -107,40 +156,35 @@ static NSArray<NSDictionary *> *axs_yincamera_indicatorTargets(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         targets = @[
-            // 1) 数据源 SBSensorActivityDataProvider（SpringBoard.framework）
-            @{@"cls": @"SBSensorActivityDataProvider",
-              @"sel": @"activeCameraAndMicrophoneActivityAttributions", @"kind": @(AxsIndicatorHookObjectGetter)},
-            @{@"cls": @"SBSensorActivityDataProvider",
-              @"sel": @"activeSensorActivityAttributions", @"kind": @(AxsIndicatorHookObjectGetter)},
-            @{@"cls": @"SBSensorActivityDataProvider",
-              @"sel": @"activeAndRecentSensorActivityAttributions", @"kind": @(AxsIndicatorHookObjectGetter)},
-            @{@"cls": @"SBSensorActivityDataProvider",
-              @"sel": @"mostRecentCameraAndMicrophoneSensorActivityAttribution", @"kind": @(AxsIndicatorHookObjectGetter)},
+            // 1) 圆点视图（独立窗 / 状态栏 portal / 灵动岛 portal 共用的最终渲染入口）
+            @{@"cls": @"SBRecordingIndicatorViewController",
+              @"sel": @"updateIndicatorVisibility:", @"kind": @(AxsIndicatorHookVisible)},
+            @{@"cls": @"SBRecordingIndicatorViewController",
+              @"sel": @"updateIndicatorVisibilityWithFastFadeAnimation:", @"kind": @(AxsIndicatorHookVisible)},
 
-            // 2) 控制中心顶部列表数据容器（ControlCenterUI.framework）
+            // 2) 状态栏传感器圆点容器（SystemStatusUI，iOS17 新状态栏）。
+            //    setHidden: 继承自 UIView，安装时用 class_addMethod 安全覆盖，避免改全局 UIView。
+            @{@"cls": @"STUIStatusBarSensorActivityView",
+              @"sel": @"setHidden:", @"kind": @(AxsIndicatorHookHidden)},
+            //    旧 UIKit 状态栏路径兜底（类存在才挂）。
+            @{@"cls": @"_UIStatusBarSensorActivityView",
+              @"sel": @"setHidden:", @"kind": @(AxsIndicatorHookHidden)},
+
+            // 3) 控制中心顶部“相机/麦克风”列表的纯 UI 数据容器（ControlCenterUI.framework）
             @{@"cls": @"CCUISensorActivityDataProvider",
               @"sel": @"activeSensorActivityData", @"kind": @(AxsIndicatorHookObjectGetter)},
             @{@"cls": @"CCUISensorActivityDataProvider",
               @"sel": @"mostRecentSensorActivityData", @"kind": @(AxsIndicatorHookObjectGetter)},
-
-            // 3a) UI 管理器：所有位置的可见性分发入口（含状态栏聚合器路径）
-            @{@"cls": @"SBRecordingIndicatorManager",
-              @"sel": @"setIndicatorVisible:", @"kind": @(AxsIndicatorHookVisibility)},
-            @{@"cls": @"SBRecordingIndicatorManager",
-              @"sel": @"setIndicatorVisibleAtStatusBarLocation:", @"kind": @(AxsIndicatorHookVisibility)},
-            @{@"cls": @"SBRecordingIndicatorManager",
-              @"sel": @"_setIndicatorVisible:atLocation:", @"kind": @(AxsIndicatorHookVisibility)},
-
-            // 3b) 圆点视图：直接渲染入口兜底
-            @{@"cls": @"SBRecordingIndicatorViewController",
-              @"sel": @"updateIndicatorVisibility:", @"kind": @(AxsIndicatorHookVisibility)},
-            @{@"cls": @"SBRecordingIndicatorViewController",
-              @"sel": @"updateIndicatorVisibilityWithFastFadeAnimation:", @"kind": @(AxsIndicatorHookVisibility)},
         ];
     });
     return targets;
 }
 
+// 安全安装单个方法：
+//  - 若方法由本类实现：保存原 IMP 后 method_setImplementation 替换；
+//  - 若方法继承自父类（如 UIView setHidden:）：先 class_addMethod 在本类添加
+//    override（bridge），原 IMP 取父类实现，绝不 method_setImplementation 父类
+//    共享 Method（否则会污染所有 UIView 实例）。
 static BOOL axs_yincamera_hookIndicatorOne(Class cls, SEL sel, AxsIndicatorHookKind kind) {
     if (!cls || !sel) return NO;
     Method method = class_getInstanceMethod(cls, sel);
@@ -150,12 +194,21 @@ static BOOL axs_yincamera_hookIndicatorOne(Class cls, SEL sel, AxsIndicatorHookK
     NSMutableDictionary *map = axs_yincamera_indicatorOrigMap();
     @synchronized (map) {
         if (map[key]) return YES;  // 已安装
-        IMP orig = method_getImplementation(method);
-        map[key] = [NSValue valueWithPointer:orig];
+
+        IMP origIMP = method_getImplementation(method);
         IMP bridge = (kind == AxsIndicatorHookObjectGetter)
             ? (IMP)axs_yincamera_indicatorObjectGetterBridge
-            : (IMP)axs_yincamera_indicatorVisibilityBridge;
-        method_setImplementation(method, bridge);
+            : (kind == AxsIndicatorHookVisible)
+                ? (IMP)axs_yincamera_indicatorVisibleBridge
+                : (IMP)axs_yincamera_indicatorHiddenBridge;
+
+        BOOL added = class_addMethod(cls, sel, bridge, method_getTypeEncoding(method));
+        if (!added) {
+            // 本类已实现该方法，直接替换其 IMP。
+            method_setImplementation(method, bridge);
+        }
+        // added=YES 时 class_addMethod 已在本类写入 bridge，origIMP 仍是父类实现。
+        map[key] = [NSValue valueWithPointer:origIMP];
     }
     return YES;
 }
@@ -218,8 +271,8 @@ static NSUInteger axs_yincamera_attemptIndicatorInstall(void) {
 
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        // 后台队列重试：SpringBoard.framework / ControlCenterUI.framework 理论上在
-        // 延迟 8s 安装时已加载，重试仅为覆盖极端的延迟加载场景。
+        // 后台队列重试：SpringBoard.framework / ControlCenterUI.framework /
+        // SystemStatusUI.framework 理论上在延迟 8s 安装时已加载，重试仅为覆盖极端延迟。
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             for (NSUInteger i = 0; i < 12; i++) {
                 @autoreleasepool {
