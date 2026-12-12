@@ -1,6 +1,7 @@
 #import "AxsYinCameraDaemonHook.h"
 #import "AxsYinCameraTrace.h"
 #import "AxsYinCameraPreferences.h"
+#import "AxsYinCameraCommon.h"
 #import <objc/runtime.h>
 #import <dlfcn.h>
 
@@ -118,6 +119,19 @@ static NSString *axs_yincamera_detectClientID(id self) {
 
 #pragma mark - 决策：是否吞掉这次“客户端进入后台”的状态上报
 
+// 读取跨进程状态文件，判断 SpringBoard 侧当前是否正在录像（供守护进程决策）。
+// fail-safe：文件缺失 / 读取异常 / 格式不符时返回 YES（按“可能在录像”保守处理，
+// 维持 v5.2 以来的保活行为，绝不在后台录像时误放行导致 reason=1 撤销）。
+static BOOL axs_yincamera_ourRecordingActive(void) {
+    @try {
+        NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:AxsYinCameraStatePath];
+        if (![st isKindOfClass:[NSDictionary class]]) return YES;
+        return [st[AxsYinCameraStateVideo] boolValue];
+    } @catch (__unused NSException *e) {
+        return YES;
+    }
+}
+
 static BOOL axs_yincamera_shouldSwallowStateUpdate(id self, SEL _cmd, id condition, id newValue) {
     NSDictionary *prefs = axs_yincamera_readPreferences();
     BOOL enabled = [prefs[@"enabled"] boolValue];
@@ -137,13 +151,27 @@ static BOOL axs_yincamera_shouldSwallowStateUpdate(id self, SEL _cmd, id conditi
     // 明确识别为其它 App 客户端（含 bundle id 形态但不含 springboard）→ 放行，不影响别的 App。
     BOOL isOtherClient = clientID.length > 0 && !isSpringBoard;
 
-    // 判定：
+    // 基础判定（默认保守保活）：
     //  - 明确是 SpringBoard 客户端 → 吞掉（我们的采集端，阻止后台/锁屏撤销）；
     //  - 明确是其它 App 客户端 → 放行（尊重系统策略，避免误伤）；
-    //  - 无法识别 → 吞掉。原因：filter 已把本 dylib 限定注入 SpringBoard 与相机守护进程，
-    //    守护进程内的状态回调绝大多数对应 SB 采集会话；若因字段名差异识别不到而放行，
-    //    会重现 v5.2 的 reason=1 失败。未知客户端吞掉是“宁可多保活”的保守选择。
+    //  - 无法识别 clientID → 先按“吞掉”保守处理：filter 已把本 dylib 限定注入
+    //    SpringBoard 与相机守护进程，守护进程内状态回调绝大多数对应 SB 采集会话；
+    //    若因字段名差异识别不到而直接放行，会重现 v5.2 的 reason=1 失败。
+    //    下方 v5.10.7 再对“明确未录像”的未知客户端做放行收紧。
     BOOL swallow = !isOtherClient;
+
+    // v5.10.7 安全收紧（仅作用于“无法识别 clientID”的未知客户端）：
+    // 若跨进程状态文件明确显示本插件当前未录像，则该未知回调更可能来自系统相机
+    // App 等其它客户端的后台释放；放行以尊重系统原生相机策略，避免误吞释放事件
+    // 导致相机不释放、状态栏绿点/橙点在 App 切后台后残留（杀后台才消失）。
+    // 录像中或状态无法确认时保持吞掉，后台录像保活不受影响（不重现 v5.2 reason=1）。
+    if (swallow && !isSpringBoard && clientID.length == 0 &&
+        !axs_yincamera_ourRecordingActive()) {
+        swallow = NO;
+        axs_yincamera_log(@"[MS-hook] 未知客户端且本插件未录像，放行后台状态更新（避免误吞相机App释放）class=%@ condition=%@ newValue=%@",
+                          NSStringFromClass(object_getClass(self)),
+                          condition ?: @"nil", newValue ?: @"nil");
+    }
 
     if (!g_axs_firstStateLogged) {
         g_axs_firstStateLogged = YES;

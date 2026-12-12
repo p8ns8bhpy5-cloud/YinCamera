@@ -518,11 +518,14 @@ static void axs_yincamera_indicatorHiddenBridge(id self, SEL _cmd, BOOL hidden) 
 #pragma mark - bridge：Manager 纯观察（init 捕获 / 数据源更新 / 显隐决策）
 
 // -[SBRecordingIndicatorManager initWithWindowScene:]
+// 标准 init hook 写法：self = orig(...) 由 ARC 正确处理 init 的 +1 所有权。
 static id axs_yincamera_managerInitBridge(id self, SEL _cmd, id scene) {
     IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
-    id result = orig ? ((id (*)(id, SEL, id))orig)(self, _cmd, scene) : self;
-    axs_yincamera_captureManager(result ?: self);
-    return result;
+    if (orig) {
+        self = ((id (*)(id, SEL, id))orig)(self, _cmd, scene);
+    }
+    axs_yincamera_captureManager(self);
+    return self;
 }
 
 // -[SBRecordingIndicatorManager activityDidChangeForSensorActivityDataProvider:]
