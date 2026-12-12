@@ -91,8 +91,10 @@ static void axs_yincamera_volumeBridge(id self, SEL _cmd, id arg) {
                        [sel containsString:@"volumeUp"] ||
                        [sel containsString:@"UpButton"];
         AxsYinCameraGestureHandler *h = [AxsYinCameraGestureHandler axs_yincamera_sharedHandler];
-        if (isUpKey) [h axs_yincamera_pressVolumeUp];
-        else [h axs_yincamera_pressVolumeDown];
+        // 传入 self：新 API 下即 SBVolumeHardwareButtonActions 实例，供长按到点读取
+        // 系统维护的 _volumeXxxIsDown 真实按住状态（旧 API 兜底对象无该 ivar，内部自动降级）。
+        if (isUpKey) [h axs_yincamera_pressVolumeUpWithActions:self];
+        else [h axs_yincamera_pressVolumeDownWithActions:self];
     } @catch (__unused NSException *e) {}
 }
 

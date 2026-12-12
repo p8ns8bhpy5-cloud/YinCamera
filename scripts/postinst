@@ -1,5 +1,5 @@
 #!/bin/sh
-# AxsYinCamera（摄隐）安装后脚本（v5.10.2）：
+# AxsYinCamera（摄隐）安装后脚本（v5.10.3）：
 #  - SpringBoard 进程负责音量键手势与 AVCaptureSession 采集；
 #  - mediaserverd / cameracaptured / replayd 守护进程负责服务端 FigCapture 保活 hook。
 #

@@ -4,6 +4,7 @@
 #import "AxsYinCameraTrace.h"
 #import "AxsYinCameraCommon.h"
 #import <mach/mach_time.h>
+#import <objc/runtime.h>
 
 // 双击判定窗口（秒）：对齐同机实测可用的 SneakyCam（0.65s）。
 static const NSTimeInterval kDoubleTapWindow = 0.65;
@@ -52,6 +53,12 @@ static NSTimeInterval axs_yincamera_uptime(void) {
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, strong) AxsYinCameraKeyState *up;
 @property (nonatomic, strong) AxsYinCameraKeyState *down;
+// 最近一次按下事件对应的硬件动作对象（SBVolumeHardwareButtonActions 实例），
+// 用于长按到点时读取系统维护的 _volumeXxxIsDown 真实按住状态。
+// 用 strong 持有：保证长按定时器（最长 3s）触发前实例不被释放；该对象本就是
+// SpringBoard 常驻的硬件动作单例，持有无副作用。
+@property (nonatomic, strong) id upActions;
+@property (nonatomic, strong) id downActions;
 @end
 
 @implementation AxsYinCameraGestureHandler
@@ -157,18 +164,87 @@ static NSTimeInterval axs_yincamera_uptime(void) {
 
 #pragma mark - 按下
 
-- (void)axs_yincamera_pressVolumeUp {
-    [self axs_yincamera_handlePressUp:YES];
+- (void)axs_yincamera_pressVolumeUpWithActions:(id)actions {
+    [self axs_yincamera_handlePressUp:YES actions:actions];
 }
-- (void)axs_yincamera_pressVolumeDown {
-    [self axs_yincamera_handlePressUp:NO];
+- (void)axs_yincamera_pressVolumeDownWithActions:(id)actions {
+    [self axs_yincamera_handlePressUp:NO actions:actions];
 }
 
-- (void)axs_yincamera_handlePressUp:(BOOL)up {
+// 判断对象是否提供系统维护的“该键是否按住”状态（SBVolumeHardwareButtonActions 的
+// _volumeIncreaseIsDown / _volumeDecreaseIsDown ivar，iOS16/17 均存在）。
+- (BOOL)axs_yincamera_actionsProvidesIsDown:(id)actions up:(BOOL)up {
+    if (!actions) return NO;
+    const char *ivarName = up ? "_volumeIncreaseIsDown" : "_volumeDecreaseIsDown";
+    Class cls = object_getClass(actions);
+    while (cls) {
+        if (class_getInstanceVariable(cls, ivarName)) return YES;
+        cls = class_getSuperclass(cls);
+    }
+    return NO;
+}
+
+// 记录最近一次事件的硬件动作对象。新 API（带 isDown ivar）实例总是优先覆盖；
+// 旧 API 兜底对象（SBVolumeControl/VolumeControl，无该 ivar）仅在尚无有效实例时兜底，
+// 避免三套 hook 上报顺序不同而把有效实例覆盖成读不到状态的对象。
+- (void)axs_yincamera_rememberActions:(id)actions up:(BOOL)up {
+    if (!actions) return;
+    if ([self axs_yincamera_actionsProvidesIsDown:actions up:up]) {
+        if (up) self.upActions = actions; else self.downActions = actions;
+    } else {
+        if (up && !self.upActions) self.upActions = actions;
+        if (!up && !self.downActions) self.downActions = actions;
+    }
+}
+
+// 长按到点时读取系统真实按住状态。
+// 返回 YES 表示“仍按住”或“无法确定（乐观放行，保持旧版长按可用）”；
+// 仅当明确读到 isDown == NO（用户已松开，即短按）时返回 NO，用于取消误触发。
+- (BOOL)axs_yincamera_isKeyStillDown:(BOOL)up {
+    id actions = up ? self.upActions : self.downActions;
+    if (!actions) return YES;  // 无实例：未知，乐观放行，避免长按失效
+
+    const char *ivarName = up ? "_volumeIncreaseIsDown" : "_volumeDecreaseIsDown";
+    Ivar ivar = NULL;
+    Class cls = object_getClass(actions);
+    while (cls) {
+        ivar = class_getInstanceVariable(cls, ivarName);
+        if (ivar) break;
+        cls = class_getSuperclass(cls);
+    }
+    if (ivar) {
+        ptrdiff_t offset = ivar_getOffset(ivar);
+        const unsigned char *base = (const unsigned char *)(__bridge void *)actions;
+        unsigned char raw = *(const volatile unsigned char *)(base + offset);
+        return raw != 0;
+    }
+
+    // ivar 找不到时用 KVC 兜底（KVC 会按 getter/ivar 顺序解析）。
+    @try {
+        NSString *key = up ? @"volumeIncreaseIsDown" : @"volumeDecreaseIsDown";
+        id value = [actions valueForKey:key];
+        if ([value isKindOfClass:[NSNumber class]]) return [value boolValue];
+    } @catch (__unused NSException *e) {}
+
+    // 仍无法确定（例如真机只走了旧 API 兜底对象）：仅记录一次，随后乐观放行，
+    // 保持旧版长按可用，避免因读取失败导致核心录像功能失效。
+    static BOOL s_didLogIsDownFallback = NO;
+    if (!s_didLogIsDownFallback) {
+        s_didLogIsDownFallback = YES;
+        axs_yincamera_log(@"[gesture] 警告：未能读取系统按住状态(_volumeXxxIsDown)，短按识别降级为旧逻辑");
+    }
+    return YES;
+}
+
+- (void)axs_yincamera_handlePressUp:(BOOL)up actions:(id)actions {
     dispatch_async(self.queue, ^{
-        // 设计要点：iOS17 实测 PressUp selector 不命中，松开事件永远不会到达。
-        // 状态机必须是“down 驱动”，绝不能用 held 做永久拦截，也不能让一次长按触发后
-        // 的残留状态挡住下一次 down（否则表现为“第一次能开、之后再也关不掉”）。
+        // 设计要点：iOS17 实测 PressUp selector 不命中，且 hook 内部 Up 方法会导致
+        // SpringBoard 注销，因此状态机必须是“down 驱动”，绝不能用 held 做永久拦截，
+        // 也不能让一次长按触发后的残留状态挡住下一次 down（否则表现为“第一次能开、
+        // 之后再也关不掉”）。短按误触发则在长按到点时用系统 isDown 状态拦截。
+        // 先记录/优选硬件动作实例（在去重之前，确保新 API 实例不被重复上报漏掉）。
+        [self axs_yincamera_rememberActions:actions up:up];
+
         AxsYinCameraKeyState *st = up ? self.up : self.down;
         NSTimeInterval now = axs_yincamera_uptime();
 
@@ -219,6 +295,16 @@ static NSTimeInterval axs_yincamera_uptime(void) {
                 if (!self) return;
                 // 若期间已被双击取消（lastPress 被清零），不再触发长按。
                 if (weakSt.lastPress == 0) return;
+                // 关键：到点时确认物理键仍按住。若系统 isDown 已为 NO，说明用户在阈值内
+                // 松开（短按），取消本次长按，避免“短按一下绑定键后残留定时器误触发”，
+                // 也避免按另一个键时被这个残留定时器误触发。
+                if (![self axs_yincamera_isKeyStillDown:weakUp]) {
+                    axs_yincamera_log(@"[gesture] 长按到点但%@已松开，判定短按，取消触发（阈值 %.2fs）",
+                                      weakUp ? @"上键" : @"下键", threshold);
+                    weakSt.lastPress = 0;
+                    [weakSt cancelLong];
+                    return;
+                }
                 // 长按触发：清除双击候选，避免后续第二次按下被误判为双击。
                 weakSt.lastPress = 0;
                 weakSt.lastLongFire = axs_yincamera_uptime();
