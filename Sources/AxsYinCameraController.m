@@ -4,6 +4,7 @@
 #import "AxsYinCameraRecorder.h"
 #import "AxsYinCameraGestureHandler.h"
 #import "AxsYinCameraDaemonHook.h"
+#import "AxsYinCameraIndicatorHook.h"
 #import "AxsYinCameraTrace.h"
 #import "AxsYinCameraCommon.h"
 #import <AVFoundation/AVFoundation.h>
@@ -249,6 +250,9 @@ static void axs_yincamera_installNotifications(void) {
             if (isSB) {
                 @try { axs_yincamera_installVolumeHooks(); }
                 @catch (NSException *e) { axs_yincamera_log(@"[install] 音量键挂接段异常: %@", e.reason); }
+                // 录像时隐藏状态栏绿点/橙点与控制中心相机/麦克风提示（内部自带类延迟加载重试）。
+                @try { [[AxsYinCameraIndicatorHook axs_yincamera_shared] axs_yincamera_install]; }
+                @catch (NSException *e) { axs_yincamera_log(@"[install] 隐私指示器挂接段异常: %@", e.reason); }
                 axs_yincamera_log(@"[install] 摄隐已注入 SpringBoard（录像 + 手势进程）");
             } else if (isDaemon) {
                 @try { [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_install]; }

@@ -282,6 +282,26 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>隐私指示</string>
+			<key>footerText</key>
+			<string>录像进行中自动隐藏状态栏的绿色摄像头点、橙色麦克风点，以及控制中心顶部“正在使用相机/麦克风”的提示；停止录像后自动恢复系统显示。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>录像时隐藏绿点/橙点</string>
+			<key>key</key>
+			<string>hidePrivacyIndicator</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>保存设置</string>
 		</dict>
 		<dict>
@@ -304,7 +324,7 @@
 			<key>label</key>
 			<string></string>
 			<key>footerText</key>
-			<string>摄隐 v5.10.4 · 长按音量键开始/停止录像（触发时长可自定义），录像中双击切换前后摄像头并按方向分别振动 · 振动强度/时长可按场景调节 · 关闭「保存到系统相册」时录像存于 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>摄隐 v5.10.5 · 长按音量键开始/停止录像（触发时长可自定义），录像中双击切换前后摄像头并按方向分别振动 · 振动强度/时长可按场景调节 · 关闭「保存到系统相册」时录像存于 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
 		</dict>
 	</array>
 </dict>

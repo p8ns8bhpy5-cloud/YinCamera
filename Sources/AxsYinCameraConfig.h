@@ -35,6 +35,7 @@
 // hapticBackIntensity   0~100 录像中双击切到后置的振动强度（默认 95）
 // hapticBackDuration    0.05~0.60 切到后置振动时长秒（默认 0.25）
 // 强度 >=90% 时叠加系统强振动通道；低强度档走可调 CoreHaptics/UIKit/显式模式。
+// hidePrivacyIndicator BOOL 录像时隐藏状态栏绿点/橙点及控制中心相机/麦克风提示（默认 YES）
 // lockScreenRecord   BOOL    锁屏/后台持续录制（代码默认 YES，面板不暴露开关）
 //
 // 以下高级键面板不暴露，代码保留默认值：
