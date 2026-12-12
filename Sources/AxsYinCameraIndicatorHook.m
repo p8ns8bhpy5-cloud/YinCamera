@@ -23,29 +23,35 @@
 //        └─> SBControlCenterController → CCUISensorActivityDataProvider
 //                                          （控制中心顶部“相机/麦克风”列表）
 //
-//  【v5.10.7 关键修正：从“被动等系统调用”改为“主动控制 + 被动兜底”】
-//  v5.10.6 只 hook 了 VC 的两个公开 updateIndicatorVisibility:，真机日志显示
-//  整个录像过程该方法几乎不被调用（真实显隐走私有
-//  _updateIndicatorVisibilityWithSpringAnimation: 或直接操作 layer/alpha）。
-//  当“先打开过系统相机 App”、指示器视图已存在且系统状态机认为无需刷新时，
-//  录像开始不会触发任何被 hook 的方法，绿点保持显示（首次录像隐藏失效，
-//  第二次录像状态机被重新驱动才隐藏）。
+//  【v5.10.8 崩溃修复：主动控制严格收敛，只走系统正规入口】
+//  v5.10.7 曾在 KVO 触发后：①递归遍历整个 connectedScenes/windows 视图树
+//  （nextResponder + subviews）；②用 object_getIvar 直接读写 VC 的
+//  _indicatorView/_indicatorContainerView 并强制 hidden=YES/alpha=0。
+//  真机在“先打开过系统相机 App（切后台残留 portal 视图）→ 长按插件录像”时，
+//  于第一条 VC 的 updateIndicatorVisibility:NO 正常返回之后、dump 之前触发
+//  EXC_BAD_ACCESS（@try 只能捕获 NSException，抓不住野指针/非法内存访问），
+//  SpringBoard 直接 respring（日志最后一行停在 VC显隐 原始=0 抑制=1 最终=0）。
 //
-//  本版三层保证：
-//   1) 主动：KVO 监听 Recorder.isVideoRecording，状态翻转即在主线程枚举所有
-//      指示器 VC（Manager ivar + 遍历 window/rootVC/childVC/视图 responder），
-//      主动调用系统隐藏入口并强制源视图 hidden/alpha，延迟多次兜底覆盖延迟创建；
-//   2) 被动：hook VC 全部显隐入口（含私有 spring 动画）+ 状态栏容器 setHidden:
-//      + 控制中心数据 getter，录像期间系统任何重新显示都被强制改回隐藏；
-//   3) 诊断：纯观察 hook Manager 的 init / activityDidChange /
-//      _setIndicatorVisible:atLocation:（只记录、绝不改参数/返回值/ivar），
-//      用于定位“相机 App 切后台绿点不消失”是状态机未更新还是视觉层未执行。
+//  v5.10.8 起主动隐藏只做一件安全的事：
+//    从已捕获 Manager 强持有的 3 个 VC ivar 取 VC（生命周期由 Manager 保证、
+//    经 isKindOfClass 校验），在主线程调用系统自己的 updateIndicatorVisibility:NO，
+//    并延迟 0.2/0.6/1.2/2.0s 重复以覆盖 VC 延迟创建。
+//  不再递归视图树、不直接读写任何私有视图对象的 hidden/alpha、不做关联对象还原。
+//  恢复（录像停止）也不主动调 YES：本版从未直接改视图，无需还原；系统状态机在
+//  采集停止后自然驱动显隐，被动 hook 在 suppressed=NO 时对所有入口完全透传。
+//
+//  【被动兜底（保留，纯透传/强制 NO，不碰 ivar）】
+//  hook VC 全部显隐入口（公开 + 私有 spring 动画）+ 状态栏容器 setHidden:
+//  + 控制中心数据 getter，录像期间系统任何重新显示都被强制改回隐藏。
+//
+//  【诊断（保留，只读）】
+//  纯观察 hook Manager 的 init / activityDidChange /
+//  _setIndicatorVisible:atLocation:（先调原 IMP 再只读记录，绝不改参数/返回值/ivar），
+//  用于定位“相机 App 切后台绿点不消失”是状态机未更新还是视觉层未执行。
 //
 //  【绝不重蹈 v5.10.5 污染状态机的覆辙】
 //  不 hook SBSensorActivityDataProvider 的 getter 返回空集合，不修改 Manager
-//  状态方法的参数或 ivar；Manager 观察 hook 先调原 IMP 再只读记录。所有主动
-//  视图操作只作用于 UIView 的 hidden/alpha（视觉层），系统状态机完全不受影响，
-//  因此录像结束 / 关闭开关后下一次相机状态变化即可自然恢复。
+//  状态方法的参数或 ivar；Manager 观察 hook 先调原 IMP 再只读记录。
 //
 //  纯 runtime method_setImplementation / class_addMethod，不引用
 //  MSHookMessageEx、不链接 substrate。所有安装与回调均 @try 容错，任何异常
@@ -55,7 +61,6 @@
 #pragma mark - 类名 / ivar 常量
 
 static NSString *const kAxsClsIndicatorVC = @"SBRecordingIndicatorViewController";
-static NSString *const kAxsClsIndicatorView = @"SBRecordingIndicatorView";
 static NSString *const kAxsClsStatusBarSensorViewST = @"STUIStatusBarSensorActivityView";
 static NSString *const kAxsClsStatusBarSensorViewUI = @"_UIStatusBarSensorActivityView";
 static NSString *const kAxsClsManager = @"SBRecordingIndicatorManager";
@@ -71,16 +76,6 @@ static NSArray<NSString *> *axs_yincamera_managerVCIvars(void) {
             @"_recordingIndicatorViewControllerSystemAperturePortal",
             @"_recordingIndicatorViewControllerUIKitStatusBarPortal",
         ];
-    });
-    return arr;
-}
-
-// VC 内部源视图 ivar。
-static NSArray<NSString *> *axs_yincamera_vcViewIvars(void) {
-    static NSArray *arr;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        arr = @[@"_indicatorView", @"_indicatorContainerView"];
     });
     return arr;
 }
@@ -174,148 +169,57 @@ static void axs_yincamera_captureManager(id mgr) {
     } @catch (__unused NSException *e) {}
 }
 
-#pragma mark - 主动控制：枚举所有指示器 VC / 视图
+#pragma mark - 主动控制：仅收集 Manager 持有的指示器 VC（v5.10.8 安全收敛）
 
-// 递归遍历视图树：通过 nextResponder 找 VC，并收集状态栏传感器容器视图。
-static void axs_yincamera_walkViewTree(UIView *view,
-                                       NSMutableArray *vcs,
-                                       NSMutableArray *views,
-                                       Class vcCls,
-                                       Class indicatorViewCls,
-                                       Class stCls,
-                                       Class uiCls) {
-    if (!view) return;
-    @try {
-        id responder = view.nextResponder;
-        if (vcCls && [responder isKindOfClass:vcCls] && ![vcs containsObject:responder]) {
-            [vcs addObject:responder];
-        }
-        if ((indicatorViewCls && [view isKindOfClass:indicatorViewCls]) ||
-            (stCls && [view isKindOfClass:stCls]) ||
-            (uiCls && [view isKindOfClass:uiCls])) {
-            if (![views containsObject:view]) [views addObject:view];
-        }
-    } @catch (__unused NSException *e) {}
-    for (UIView *sub in view.subviews) {
-        axs_yincamera_walkViewTree(sub, vcs, views, vcCls, indicatorViewCls, stCls, uiCls);
-    }
-}
-
-// 收集当前所有指示器 VC 与状态栏容器视图：
-//  来源 1：已捕获 Manager 的 3 个 VC ivar（最精准）；
-//  来源 2：遍历所有 window（含各 UIWindowScene）的 rootVC / childVC / 视图 responder。
-static void axs_yincamera_collectIndicatorObjects(NSMutableArray **outVCs,
-                                                 NSMutableArray **outViews) {
+// 收集当前所有指示器 VC。
+// 唯一来源：已捕获 Manager 强持有的 3 个 VC ivar。Manager 是指示器状态机、
+// 长生命周期，VC 由其强持有；这里再做 isKindOfClass 校验，杜绝野指针/错类。
+// 【不要】在此遍历 window 视图树或 nextResponder/subviews（v5.10.7 崩溃源）。
+static void axs_yincamera_collectIndicatorVCs(NSMutableArray **outVCs) {
     NSMutableArray *vcs = [NSMutableArray array];
-    NSMutableArray *views = [NSMutableArray array];
-
     Class vcCls = NSClassFromString(kAxsClsIndicatorVC);
-    Class indicatorViewCls = NSClassFromString(kAxsClsIndicatorView);
-    Class stCls = NSClassFromString(kAxsClsStatusBarSensorViewST);
-    Class uiCls = NSClassFromString(kAxsClsStatusBarSensorViewUI);
-
-    // 来源 1：Manager ivar
     @try {
         for (id mgr in axs_yincamera_managerSet().allObjects) {
             Class mgrCls = object_getClass(mgr);
             for (NSString *ivarName in axs_yincamera_managerVCIvars()) {
                 Ivar iv = class_getInstanceVariable(mgrCls, ivarName.UTF8String);
                 if (!iv) continue;
-                id vc = object_getIvar(mgr, iv);
+                id vc = object_getIvar(mgr, iv);  // 对象 ivar，Manager 强持有，安全
                 if (vc && vcCls && [vc isKindOfClass:vcCls] && ![vcs containsObject:vc]) {
                     [vcs addObject:vc];
                 }
             }
         }
     } @catch (__unused NSException *e) {}
-
-    // 来源 2：window 枚举
-    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-    @try {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if ([scene isKindOfClass:[UIWindowScene class]]) {
-                [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
-            }
-        }
-    } @catch (__unused NSException *e) {}
-    @try {
-        [windows addObjectsFromArray:[UIApplication sharedApplication].windows];
-    } @catch (__unused NSException *e) {}
-
-    NSMutableSet *seenWindows = [NSMutableSet set];
-    for (UIWindow *w in windows) {
-        if (!w || [seenWindows containsObject:w]) continue;
-        [seenWindows addObject:w];
-
-        @try {
-            NSMutableArray<UIViewController *> *stack = [NSMutableArray array];
-            if (w.rootViewController) [stack addObject:w.rootViewController];
-            while (stack.count) {
-                UIViewController *vc = stack.lastObject;
-                [stack removeLastObject];
-                if (!vc) continue;
-                if (vcCls && [vc isKindOfClass:vcCls] && ![vcs containsObject:vc]) {
-                    [vcs addObject:vc];
-                }
-                [stack addObjectsFromArray:vc.childViewControllers];
-            }
-            axs_yincamera_walkViewTree(w, vcs, views, vcCls, indicatorViewCls, stCls, uiCls);
-        } @catch (__unused NSException *e) {}
-    }
-
     if (outVCs) *outVCs = vcs;
-    if (outViews) *outViews = views;
 }
 
-#pragma mark - 视图原始状态记录（关联对象，恢复时还原）
-
-static const void *kAxsOrigHiddenKey = &kAxsOrigHiddenKey;
-static const void *kAxsOrigAlphaKey = &kAxsOrigAlphaKey;
-
-static void axs_yincamera_saveViewOriginal(UIView *v) {
-    if (!v) return;
+// 安全读取基本类型 ivar（如 unsigned long long _indicatorState）。
+// 不能用 object_getIvar：它按对象 id 返回，会把整数位模式当指针；改用 ivar offset 直读。
+static unsigned long long axs_yincamera_readUllIvar(id obj, NSString *ivarName) {
     @try {
-        if (objc_getAssociatedObject(v, kAxsOrigHiddenKey)) return;  // 已记录
-        objc_setAssociatedObject(v, kAxsOrigHiddenKey, @(v.hidden),
-                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(v, kAxsOrigAlphaKey, @(v.alpha),
-                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } @catch (__unused NSException *e) {}
+        Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName.UTF8String);
+        if (!iv) return 0;
+        const char *base = (const char *)(__bridge void *)obj;
+        return *(const unsigned long long *)(base + ivar_getOffset(iv));
+    } @catch (__unused NSException *e) {
+        return 0;
+    }
 }
 
-static void axs_yincamera_restoreViewOriginal(UIView *v) {
-    if (!v) return;
-    @try {
-        NSNumber *h = objc_getAssociatedObject(v, kAxsOrigHiddenKey);
-        NSNumber *a = objc_getAssociatedObject(v, kAxsOrigAlphaKey);
-        if (h) v.hidden = h.boolValue;
-        if (a) v.alpha = a.floatValue;
-        objc_setAssociatedObject(v, kAxsOrigHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(v, kAxsOrigAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } @catch (__unused NSException *e) {}
-}
+#pragma mark - 诊断 dump（只读类名/状态，不碰视图对象属性）
 
-#pragma mark - 诊断 dump
-
-static void axs_yincamera_dumpIndicatorState(NSArray *vcs, NSArray *views) {
+static void axs_yincamera_dumpIndicatorVCs(NSArray *vcs) {
     @try {
         NSMutableArray *desc = [NSMutableArray array];
-        Class vcCls = NSClassFromString(kAxsClsIndicatorVC);
         for (id vc in vcs) {
-            unsigned long long state = 0;
-            Ivar stateIvar = class_getInstanceVariable(object_getClass(vc), "_indicatorState");
-            if (stateIvar) state = (unsigned long long)object_getIvar(vc, stateIvar);
-            UIView *iv = nil;
-            Ivar ivIvar = class_getInstanceVariable(object_getClass(vc), "_indicatorView");
-            if (ivIvar) iv = object_getIvar(vc, ivIvar);
-            [desc addObject:[NSString stringWithFormat:@"%@(state=%llu,viewHidden=%d,alpha=%.2f)",
-                             NSStringFromClass(object_getClass(vc)), state,
-                             iv.hidden, iv.alpha]];
+            unsigned long long state = axs_yincamera_readUllIvar(vc, @"_indicatorState");
+            [desc addObject:[NSString stringWithFormat:@"%@(state=%llu)",
+                             NSStringFromClass(object_getClass(vc)), state]];
         }
-        axs_yincamera_log(@"[indicator] 主动隐藏 dump：VC=%lu [%@] 容器视图=%lu",
+        axs_yincamera_log(@"[indicator] 主动隐藏 VC：%lu 个 [%@]",
                           (unsigned long)vcs.count,
-                          desc.count ? [desc componentsJoinedByString:@"; "] : @"无",
-                          (unsigned long)views.count);
+                          desc.count ? [desc componentsJoinedByString:@"; "] : @"无");
     } @catch (__unused NSException *e) {}
 }
 
@@ -355,9 +259,12 @@ static void axs_yincamera_dumpManagers(NSString *phase) {
     } @catch (__unused NSException *e) {}
 }
 
-#pragma mark - 主动应用（隐藏 / 恢复）
+#pragma mark - 主动应用（仅调用系统正规显隐入口，v5.10.8）
 
 // 必须在主线程调用；内部自动切主线程。
+// 只对 Manager 持有的有效 VC 调用系统自己的 updateIndicatorVisibility:NO，
+// 不直接改任何视图 hidden/alpha、不做关联对象还原。系统方法内部会正确处理
+// 动画与 portal 投影，避免与系统布局/动画冲突导致的硬崩溃。
 static void axs_yincamera_applyIndicatorHidden(BOOL hidden) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -370,71 +277,32 @@ static void axs_yincamera_applyIndicatorHidden(BOOL hidden) {
     if (hidden && !suppressed) return;  // 状态已翻转，无需再隐藏
 
     NSMutableArray *vcs = nil;
-    NSMutableArray *views = nil;
-    axs_yincamera_collectIndicatorObjects(&vcs, &views);
+    axs_yincamera_collectIndicatorVCs(&vcs);
 
     if (hidden) {
         for (id vc in vcs) {
             @try {
-                // 1) 走系统正规可见性入口（会经过本插件 bridge，suppressed 时强制 NO）。
                 if ([vc respondsToSelector:@selector(updateIndicatorVisibility:)]) {
+                    // 调用前留痕：若该 VC 的系统方法内部硬崩溃，最后一行可定位到具体类。
+                    axs_yincamera_log(@"[indicator] 主动调用 %@ updateIndicatorVisibility:NO",
+                                      NSStringFromClass(object_getClass(vc)));
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(
                         vc, @selector(updateIndicatorVisibility:), NO);
-                }
-                // 2) 直接强制源视图不可见，覆盖系统动画/状态机未刷新的时序。
-                Class vcCls = object_getClass(vc);
-                for (NSString *ivarName in axs_yincamera_vcViewIvars()) {
-                    Ivar iv = class_getInstanceVariable(vcCls, ivarName.UTF8String);
-                    if (!iv) continue;
-                    UIView *sub = object_getIvar(vc, iv);
-                    if ([sub isKindOfClass:[UIView class]]) {
-                        axs_yincamera_saveViewOriginal(sub);
-                        sub.hidden = YES;
-                        sub.alpha = 0.0;
-                    }
                 }
             } @catch (NSException *e) {
                 axs_yincamera_log(@"[indicator] 主动隐藏 VC 异常: %@", e.reason);
             }
         }
-        // 3) 状态栏 portal 容器视图兜底。
-        for (UIView *v in views) {
-            @try {
-                axs_yincamera_saveViewOriginal(v);
-                v.hidden = YES;
-                v.alpha = 0.0;
-            } @catch (__unused NSException *e) {}
-        }
-        axs_yincamera_dumpIndicatorState(vcs, views);
+        axs_yincamera_dumpIndicatorVCs(vcs);
         axs_yincamera_dumpManagers(@"隐藏");
-    } else {
-        // 恢复：还原我们主动改过的视图；VC 走一次系统可见性入口让其按当前真实状态刷新。
-        for (id vc in vcs) {
-            @try {
-                Class vcCls = object_getClass(vc);
-                for (NSString *ivarName in axs_yincamera_vcViewIvars()) {
-                    Ivar iv = class_getInstanceVariable(vcCls, ivarName.UTF8String);
-                    if (!iv) continue;
-                    UIView *sub = object_getIvar(vc, iv);
-                    if ([sub isKindOfClass:[UIView class]]) {
-                        axs_yincamera_restoreViewOriginal(sub);
-                    }
-                }
-                if ([vc respondsToSelector:@selector(updateIndicatorVisibility:)]) {
-                    ((void (*)(id, SEL, BOOL))objc_msgSend)(
-                        vc, @selector(updateIndicatorVisibility:), YES);
-                }
-            } @catch (__unused NSException *e) {}
-        }
-        for (UIView *v in views) {
-            @try { axs_yincamera_restoreViewOriginal(v); } @catch (__unused NSException *e) {}
-        }
-        axs_yincamera_log(@"[indicator] 主动恢复完成：VC=%lu 容器视图=%lu",
-                          (unsigned long)vcs.count, (unsigned long)views.count);
     }
+    // hidden==NO（录像停止）：不主动调用 YES、不还原视图。
+    // 本版从未直接修改视图，无需还原；系统状态机在采集停止后自然驱动显隐，
+    // 被动 hook 在 suppressed=NO 时对所有入口完全透传，系统后续的 YES 会正常显示。
+    // 主动强制 YES 反而可能在“相机 App 已切后台、无真实活动”时把残留绿点重新点亮。
 }
 
-// 录像状态翻转后的主动应用 + 延迟兜底（覆盖指示器 window/VC 延迟创建）。
+// 录像状态翻转后的主动应用 + 延迟兜底（覆盖指示器 VC 延迟创建/Manager 延迟捕获）。
 static void axs_yincamera_handleRecordingStateChange(BOOL recording) {
     if (recording) {
         axs_yincamera_applyIndicatorHidden(YES);
@@ -450,18 +318,8 @@ static void axs_yincamera_handleRecordingStateChange(BOOL recording) {
             });
         }
     } else {
-        axs_yincamera_applyIndicatorHidden(NO);
-        for (NSNumber *delay in @[@0.3, @1.0]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                          dispatch_get_main_queue(), ^{
-                @try {
-                    if (!axs_yincamera_indicatorSuppressed()) {
-                        axs_yincamera_applyIndicatorHidden(NO);
-                    }
-                } @catch (__unused NSException *e) {}
-            });
-        }
+        // 停止录像：不主动恢复视觉，交给系统原生状态链路（见 apply 注释）。
+        axs_yincamera_log(@"[indicator] 录像状态翻转：已停止，等待系统状态机刷新指示器");
     }
 }
 
@@ -491,8 +349,9 @@ static void axs_yincamera_indicatorVisibleBridge(id self, SEL _cmd, BOOL visible
     if (orig) {
         ((void (*)(id, SEL, BOOL))orig)(self, _cmd, visible);
     }
-    // 诊断：记录系统本来想设置的值与最终值，定位相机后台/首次录像时序。
-    axs_yincamera_log(@"[indicator] VC显隐 %@ 原始=%d 抑制=%d 最终=%d",
+    // 诊断：记录具体 VC 类名、系统本来想设置的值与最终值，定位相机后台/首次录像时序。
+    axs_yincamera_log(@"[indicator] VC显隐 %@.%@ 原始=%d 抑制=%d 最终=%d",
+                      NSStringFromClass(object_getClass(self)),
                       NSStringFromSelector(_cmd), originalVisible, suppressed, visible);
 }
 
@@ -702,7 +561,7 @@ static NSUInteger axs_yincamera_attemptIndicatorInstall(void) {
     return retryable;
 }
 
-#pragma mark - KVO：监听录像状态翻转，主动触发隐藏/恢复
+#pragma mark - KVO：监听录像状态翻转，主动触发隐藏
 
 @interface AxsYinCameraIndicatorHook ()
 @property (nonatomic, assign) BOOL axs_yincamera_kvoInstalled;
