@@ -209,7 +209,8 @@ static unsigned long long axs_yincamera_readUllIvar(id obj, NSString *ivarName) 
 
 #pragma mark - 诊断 dump（只读类名/状态，不碰视图对象属性）
 
-static void axs_yincamera_dumpIndicatorVCs(NSArray *vcs) {
+// 只读描述 VC 列表（类名 + _indicatorState），不碰视图对象属性。
+static NSString *axs_yincamera_indicatorVCsDescription(NSArray *vcs) {
     @try {
         NSMutableArray *desc = [NSMutableArray array];
         for (id vc in vcs) {
@@ -217,10 +218,10 @@ static void axs_yincamera_dumpIndicatorVCs(NSArray *vcs) {
             [desc addObject:[NSString stringWithFormat:@"%@(state=%llu)",
                              NSStringFromClass(object_getClass(vc)), state]];
         }
-        axs_yincamera_log(@"[indicator] 主动隐藏 VC：%lu 个 [%@]",
-                          (unsigned long)vcs.count,
-                          desc.count ? [desc componentsJoinedByString:@"; "] : @"无");
-    } @catch (__unused NSException *e) {}
+        return desc.count ? [desc componentsJoinedByString:@"; "] : @"无";
+    } @catch (__unused NSException *e) {
+        return @"读取失败";
+    }
 }
 
 #pragma mark - Manager 状态只读诊断
@@ -235,9 +236,9 @@ static BOOL axs_yincamera_managerBoolGetter(id mgr, SEL sel) {
     return NO;
 }
 
-// 主动隐藏时 dump 捕获到的 Manager 状态机缓存，用于区分“系统仍认为相机活跃”
+// 只读描述 Manager 状态机缓存（活跃归因数 / 可见性），用于区分“系统仍认为相机活跃”
 // （数据源/守护进程未释放）与“状态机已清空但视觉层未隐藏”。
-static void axs_yincamera_dumpManagers(NSString *phase) {
+static NSString *axs_yincamera_managersDescription(void) {
     @try {
         NSMutableArray *desc = [NSMutableArray array];
         for (id mgr in axs_yincamera_managerSet().allObjects) {
@@ -252,14 +253,26 @@ static void axs_yincamera_dumpManagers(NSString *phase) {
             [desc addObject:[NSString stringWithFormat:@"活跃归因=%lu 可见=%d 状态栏可见=%d",
                              (unsigned long)activeCount, vis, visStatus]];
         }
-        if (desc.count) {
-            axs_yincamera_log(@"[indicator] 主动隐藏时 Manager[%@]: %@",
-                              phase, [desc componentsJoinedByString:@"; "]);
-        }
-    } @catch (__unused NSException *e) {}
+        return desc.count ? [desc componentsJoinedByString:@"; "] : nil;
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
 }
 
-#pragma mark - 主动应用（仅调用系统正规显隐入口，v5.10.8）
+#pragma mark - 主动应用（仅调用系统正规显隐入口，v5.10.8；v5.10.9 日志降噪）
+
+// 一次录像会“立即 + 4 次延迟兜底”重复 apply，VC/Manager 状态通常不变。
+// 以下状态仅用于日志去重：系统调用每次都照常执行，降噪只影响输出，不影响隐藏。
+static NSHashTable *axs_yincamera_loggedIndicatorVCs(void) {
+    static NSHashTable *table;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        table = [NSHashTable weakObjectsHashTable];  // 不持有 VC，避免影响系统对象生命周期
+    });
+    return table;
+}
+static NSString *axs_yincamera_lastApplySignature = nil;
+static CFAbsoluteTime axs_yincamera_lastApplyLogTime = 0;
 
 // 必须在主线程调用；内部自动切主线程。
 // 只对 Manager 持有的有效 VC 调用系统自己的 updateIndicatorVisibility:NO，
@@ -280,12 +293,17 @@ static void axs_yincamera_applyIndicatorHidden(BOOL hidden) {
     axs_yincamera_collectIndicatorVCs(&vcs);
 
     if (hidden) {
+        NSHashTable *loggedVCs = axs_yincamera_loggedIndicatorVCs();
         for (id vc in vcs) {
             @try {
                 if ([vc respondsToSelector:@selector(updateIndicatorVisibility:)]) {
-                    // 调用前留痕：若该 VC 的系统方法内部硬崩溃，最后一行可定位到具体类。
-                    axs_yincamera_log(@"[indicator] 主动调用 %@ updateIndicatorVisibility:NO",
-                                      NSStringFromClass(object_getClass(vc)));
+                    // 调用前留痕：每个 VC 在本次录像会话首次调用时打印一次，
+                    // 若系统方法内部硬崩溃，最后一行仍可定位到具体类；延迟兜底不重复刷屏。
+                    if (![loggedVCs containsObject:vc]) {
+                        [loggedVCs addObject:vc];
+                        axs_yincamera_log(@"[indicator] 主动调用 %@ updateIndicatorVisibility:NO",
+                                          NSStringFromClass(object_getClass(vc)));
+                    }
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(
                         vc, @selector(updateIndicatorVisibility:), NO);
                 }
@@ -293,8 +311,24 @@ static void axs_yincamera_applyIndicatorHidden(BOOL hidden) {
                 axs_yincamera_log(@"[indicator] 主动隐藏 VC 异常: %@", e.reason);
             }
         }
-        axs_yincamera_dumpIndicatorVCs(vcs);
-        axs_yincamera_dumpManagers(@"隐藏");
+
+        // 状态签名去重：仅首次 / 状态变化 / 距上次输出超过 3 秒时打印完整诊断。
+        NSString *vcDesc = axs_yincamera_indicatorVCsDescription(vcs);
+        NSString *mgrDesc = axs_yincamera_managersDescription();
+        NSString *signature = [NSString stringWithFormat:@"VC[%@] MGR[%@]", vcDesc, mgrDesc];
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        BOOL changed = axs_yincamera_lastApplySignature == nil ||
+                       ![axs_yincamera_lastApplySignature isEqualToString:signature];
+        BOOL stale = (now - axs_yincamera_lastApplyLogTime) > 3.0;
+        if (changed || stale) {
+            axs_yincamera_lastApplySignature = signature;
+            axs_yincamera_lastApplyLogTime = now;
+            axs_yincamera_log(@"[indicator] 主动隐藏 VC：%lu 个 [%@]",
+                              (unsigned long)vcs.count, vcDesc);
+            if (mgrDesc.length) {
+                axs_yincamera_log(@"[indicator] 主动隐藏时 Manager[隐藏]: %@", mgrDesc);
+            }
+        }
     }
     // hidden==NO（录像停止）：不主动调用 YES、不还原视图。
     // 本版从未直接修改视图，无需还原；系统状态机在采集停止后自然驱动显隐，
@@ -305,6 +339,10 @@ static void axs_yincamera_applyIndicatorHidden(BOOL hidden) {
 // 录像状态翻转后的主动应用 + 延迟兜底（覆盖指示器 VC 延迟创建/Manager 延迟捕获）。
 static void axs_yincamera_handleRecordingStateChange(BOOL recording) {
     if (recording) {
+        // 新录像会话：重置调用留痕与日志去重，保证首次 apply 输出完整诊断。
+        [axs_yincamera_loggedIndicatorVCs() removeAllObjects];
+        axs_yincamera_lastApplySignature = nil;
+        axs_yincamera_lastApplyLogTime = 0;
         axs_yincamera_applyIndicatorHidden(YES);
         for (NSNumber *delay in @[@0.2, @0.6, @1.2, @2.0]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,

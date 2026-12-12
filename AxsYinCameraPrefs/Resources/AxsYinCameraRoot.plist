@@ -10,9 +10,9 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>基本设置</string>
+			<string>通用</string>
 			<key>footerText</key>
-			<string>打开总开关后，音量键手势才会生效。</string>
+			<string>总开关关闭时，所有音量键手势与后台录像均不生效。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -26,37 +26,117 @@
 			<key>default</key>
 			<false/>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>摄像头</string>
+			<string>长按录像 · 音量键</string>
+			<key>footerText</key>
+			<string>按住绑定的音量键达到设定时长即开始录像，再次长按停止；触发时间范围 0.3~3.0 秒。振动强度拖到 0 关闭，90% 以上叠加系统强振动。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>启用音量键长按</string>
+			<key>key</key>
+			<string>longPressEnabled</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<true/>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>选择摄像头</string>
+			<string>长按录像开关</string>
 			<key>action</key>
 			<string>axs_yincamera_chooseValue:</string>
 			<key>key</key>
-			<string>cameraPosition</string>
+			<string>longVideoKey</string>
 			<key>defaults</key>
 			<string>com.axs.yincamera</string>
 			<key>choiceKind</key>
-			<string>camera</string>
+			<string>longVideoKey</string>
 			<key>default</key>
-			<integer>0</integer>
-			<key>footerText</key>
-			<string>选择后置或前置摄像头；录像过程中切换会立即热切换，空闲时切换会在下次录像生效。</string>
+			<string>down</string>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>cellClass</key>
+			<string>AxsYinCameraSliderCell</string>
+			<key>label</key>
+			<string>长按触发时间</string>
+			<key>key</key>
+			<string>longPressDuration</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<real>1.0</real>
+			<key>min</key>
+			<real>0.3</real>
+			<key>max</key>
+			<real>3.0</real>
+			<key>step</key>
+			<real>0.1</real>
+			<key>valueKind</key>
+			<string>seconds</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>cellClass</key>
+			<string>AxsYinCameraSliderCell</string>
+			<key>label</key>
+			<string>录像振动强度</string>
+			<key>key</key>
+			<string>hapticVideoIntensity</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<integer>100</integer>
+			<key>min</key>
+			<real>0.0</real>
+			<key>max</key>
+			<real>100.0</real>
+			<key>step</key>
+			<real>5.0</real>
+			<key>valueKind</key>
+			<string>percent</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>cellClass</key>
+			<string>AxsYinCameraSliderCell</string>
+			<key>label</key>
+			<string>录像振动时长</string>
+			<key>key</key>
+			<string>hapticVideoDuration</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>default</key>
+			<real>0.18</real>
+			<key>min</key>
+			<real>0.05</real>
+			<key>max</key>
+			<real>0.6</real>
+			<key>step</key>
+			<real>0.01</real>
+			<key>valueKind</key>
+			<string>seconds</string>
+		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>音量键双击（切换摄像头）</string>
+			<string>双击切换摄像头 · 音量键</string>
 			<key>footerText</key>
-			<string>仅在录像进行中生效：双击绑定的音量键，在当前录像里临时切换前/后摄像头，录像不中断并按下方对应方向振动；未录像时双击不动作、不振动。强度拖到 0 即关闭该方向振动，强度 90% 以上叠加系统强振动。</string>
+			<string>仅录像进行中生效：双击绑定键临时切换前/后摄像头，录像不中断并按方向振动；未录像时双击不动作。强度拖到 0 关闭该方向振动，90% 以上叠加系统强振动。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -74,7 +154,7 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>双击切换摄像头（绑定按键）</string>
+			<string>双击切换摄像头</string>
 			<key>action</key>
 			<string>axs_yincamera_chooseValue:</string>
 			<key>key</key>
@@ -174,117 +254,39 @@
 			<key>valueKind</key>
 			<string>seconds</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>音量键长按（录像开关）</string>
-			<key>footerText</key>
-			<string>按住所选音量键达到设定秒数即开始录像，再次长按即停止；开始与停止共用下方录像振动。强度拖到 0 即关闭振动，强度 90% 以上叠加系统强振动。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>启用音量键长按</string>
-			<key>key</key>
-			<string>longPressEnabled</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>label</key>
-			<string>长按触发时间（秒）</string>
-			<key>key</key>
-			<string>longPressDuration</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<string>1.0</string>
-			<key>placeholder</key>
-			<string>例如 1.0（范围 0.3 ~ 3.0）</string>
-			<key>isDecimalPad</key>
-			<true/>
-			<key>noAutoCorrect</key>
-			<true/>
-			<key>autoCaps</key>
-			<string>None</string>
-			<key>textFieldShouldPopOnReturn</key>
-			<true/>
-			<key>footerText</key>
-			<string>直接输入秒数，例如 1 表示按住 1 秒触发；合法范围 0.3 ~ 3.0，非法输入自动回退默认 1.0。</string>
+			<string>摄像头</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>长按录像开关（绑定按键）</string>
+			<string>选择摄像头</string>
 			<key>action</key>
 			<string>axs_yincamera_chooseValue:</string>
 			<key>key</key>
-			<string>longVideoKey</string>
+			<string>cameraPosition</string>
 			<key>defaults</key>
 			<string>com.axs.yincamera</string>
 			<key>choiceKind</key>
-			<string>longVideoKey</string>
+			<string>camera</string>
 			<key>default</key>
-			<string>down</string>
+			<integer>0</integer>
+			<key>footerText</key>
+			<string>选择后置或前置摄像头；录像过程中切换会立即热切换，空闲时切换会在下次录像生效。</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSTitleValueCell</string>
-			<key>cellClass</key>
-			<string>AxsYinCameraSliderCell</string>
-			<key>label</key>
-			<string>录像振动强度</string>
-			<key>key</key>
-			<string>hapticVideoIntensity</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<integer>100</integer>
-			<key>min</key>
-			<real>0.0</real>
-			<key>max</key>
-			<real>100.0</real>
-			<key>step</key>
-			<real>5.0</real>
-			<key>valueKind</key>
-			<string>percent</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSTitleValueCell</string>
-			<key>cellClass</key>
-			<string>AxsYinCameraSliderCell</string>
-			<key>label</key>
-			<string>录像振动时长</string>
-			<key>key</key>
-			<string>hapticVideoDuration</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<real>0.18</real>
-			<key>min</key>
-			<real>0.05</real>
-			<key>max</key>
-			<real>0.6</real>
-			<key>step</key>
-			<real>0.01</real>
-			<key>valueKind</key>
-			<string>seconds</string>
-		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>隐私指示</string>
+			<string>隐私保护</string>
 			<key>footerText</key>
-			<string>录像进行中自动隐藏状态栏的绿色摄像头点、橙色麦克风点，以及控制中心顶部“正在使用相机/麦克风”的提示；停止录像后自动恢复系统显示。</string>
+			<string>录像中自动隐藏状态栏绿色摄像头点、橙色麦克风点及控制中心“正在使用相机/麦克风”提示，停止录像后恢复系统显示。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -298,11 +300,12 @@
 			<key>default</key>
 			<true/>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>保存设置</string>
+			<string>存储</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -318,13 +321,14 @@
 			<key>footerText</key>
 			<string>打开：录像同时保存到系统相册。关闭：不写入相册，仅保存到文件夹 /var/mobile/Media/Camera（可用 Filza 查看）。</string>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string></string>
 			<key>footerText</key>
-			<string>摄隐 v5.10.8 · 长按音量键开始/停止录像（触发时长可自定义），录像中双击切换前后摄像头并按方向分别振动 · 振动强度/时长可按场景调节 · 关闭「保存到系统相册」时录像存于 /var/mobile/Media/Camera · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>摄隐 v5.10.9 · 日志 /var/mobile/Library/YinCamera.log</string>
 		</dict>
 	</array>
 </dict>

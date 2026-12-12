@@ -3,10 +3,13 @@
 #import "AxsYinCameraCommon.h"
 #import "AxsYinCameraTrace.h"
 #import "AxsYinCameraSliderCell.h"
+#import "AxsYinCameraTheme.h"
+#import "AxsYinCameraHeaderView.h"
 #import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
 
 @interface AxsYinCameraRootListController () <AxsYinCameraSliderCellHandler>
+@property (nonatomic, strong) AxsYinCameraHeaderView *axs_headerView;
 @end
 
 @implementation AxsYinCameraRootListController
@@ -18,6 +21,57 @@
         [self axs_yincamera_refreshChoiceTitles];
     }
     return _specifiers;
+}
+
+#pragma mark - 品牌头部与主题
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"摄隐";
+    self.view.tintColor = axs_yincamera_themeColor();
+    self.table.tintColor = axs_yincamera_themeColor();
+    [self axs_yincamera_installHeader];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self axs_yincamera_syncHeaderWidth];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self axs_yincamera_syncHeaderWidth];
+}
+
+- (void)axs_yincamera_installHeader {
+    if (!self.table) return;
+    CGFloat width = self.table.bounds.size.width;
+    if (width <= 0) width = [UIScreen mainScreen].bounds.size.width;
+    CGFloat height = [AxsYinCameraHeaderView axs_yincamera_preferredHeight];
+    AxsYinCameraHeaderView *header =
+        [[AxsYinCameraHeaderView alloc] initWithFrame:CGRectMake(0, 0, width, height)];
+    self.axs_headerView = header;
+    self.table.tableHeaderView = header;
+}
+
+- (void)axs_yincamera_syncHeaderWidth {
+    if (!self.table) return;
+    if (!self.axs_headerView) {
+        [self axs_yincamera_installHeader];
+        return;
+    }
+    CGFloat width = CGRectGetWidth(self.table.bounds);
+    if (width <= 0) return;
+    BOOL needsAttach = (self.table.tableHeaderView != self.axs_headerView);
+    BOOL widthChanged = fabs(self.axs_headerView.bounds.size.width - width) > 0.5;
+    if (needsAttach || widthChanged) {
+        CGRect frame = self.axs_headerView.frame;
+        frame.size.width = width;
+        frame.size.height = [AxsYinCameraHeaderView axs_yincamera_preferredHeight];
+        self.axs_headerView.frame = frame;
+        // 重新赋值以让 table 按新宽度重算 header 高度与 contentSize。
+        self.table.tableHeaderView = self.axs_headerView;
+    }
 }
 
 #pragma mark - 选择类设置（actionSheet，替代会闪退的 PSLinkListCell 子列表）
@@ -78,7 +132,11 @@
     NSArray<NSArray *> *choices = [self axs_yincamera_choicesForKind:kind];
     if (kind.length == 0 || key.length == 0 || choices.count == 0) return;
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:spec.name
+    // 弹窗标题用 plist 原始 label，避免被“标签：当前值”的展示名污染。
+    NSString *sheetTitle = [spec propertyForKey:@"label"];
+    if (sheetTitle.length == 0) sheetTitle = spec.name ?: @"请选择";
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:sheetTitle
                                                                    message:nil
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     // iPad 适配：actionSheet 需要 popover 锚点，否则崩溃。
@@ -119,8 +177,7 @@
     NSString *key = [specifier propertyForKey:@"key"];
     if (key.length == 0) return nil;
     id value = axs_yincamera_readPreferences()[key] ?: [specifier propertyForKey:@"default"];
-    // 文本输入框（PSEditTextCell）要求 NSString：旧版本可能把秒数存成 NSNumber，
-    // 直接返回会让 textField 绑定异常、表现为“能看到值但无法编辑”，这里统一转成字符串。
+    // 长按触发时间统一返回字符串：旧版本可能存成 NSNumber，滑条/文本都按字符串解析。
     if ([key isEqualToString:@"longPressDuration"]) {
         if ([value isKindOfClass:[NSNumber class]]) {
             return [(NSNumber *)value stringValue];
@@ -163,22 +220,88 @@
 
 #pragma mark - 振动滑条（强度/时长，按场景复用同一 cell）
 
-// 滑条 cell 即将显示时挂接 handler，并从已保存配置刷新一次数值。
+// 滑条 cell 即将显示时挂接 handler，并从已保存配置刷新一次数值；同时统一主题与图标。
 - (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell
     forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([PSListController instancesRespondToSelector:_cmd]) {
         [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath];
     }
+    PSSpecifier *specifier = [self specifierAtIndexPath:indexPath];
+    if (!specifier) return;
+
     if ([cell isKindOfClass:[AxsYinCameraSliderCell class]]) {
         AxsYinCameraSliderCell *sliderCell = (AxsYinCameraSliderCell *)cell;
         sliderCell.handler = self;
         [sliderCell axs_yincamera_reloadState];
     }
+
+    [self axs_yincamera_applyThemeToCell:cell specifier:specifier];
+}
+
+- (void)axs_yincamera_applyThemeToCell:(UITableViewCell *)cell specifier:(PSSpecifier *)specifier {
+    NSString *prefKey = [specifier propertyForKey:@"key"];
+
+    // 开关统一为主题色（UISwitch 可能挂在 accessoryView 或 contentView）。
+    for (UIView *sub in [self axs_yincamera_allSubviewsOfView:cell]) {
+        if ([sub isKindOfClass:[UISwitch class]]) {
+            ((UISwitch *)sub).onTintColor = axs_yincamera_themeColor();
+        }
+    }
+
+    // 左侧 SF Symbol 图标；分组标题（无 key）保持系统原样。
+    NSString *symbol = prefKey.length ? [self axs_yincamera_symbolNameForKey:prefKey] : nil;
+    if (symbol.length) {
+        UIImage *image = axs_yincamera_symbolImage(symbol, 18.0);
+        if (image) {
+            cell.imageView.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+            cell.imageView.tintColor = axs_yincamera_themeColor();
+            cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
+        }
+    } else {
+        cell.imageView.image = nil;
+    }
+}
+
+- (NSArray<UIView *> *)axs_yincamera_allSubviewsOfView:(UIView *)view {
+    NSMutableArray<UIView *> *result = [NSMutableArray array];
+    for (UIView *sub in view.subviews) {
+        [result addObject:sub];
+        [result addObjectsFromArray:[self axs_yincamera_allSubviewsOfView:sub]];
+    }
+    return result;
+}
+
+- (NSString *)axs_yincamera_symbolNameForKey:(NSString *)key {
+    static NSDictionary<NSString *, NSString *> *map;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = @{
+            @"enabled": @"power.circle.fill",
+            @"saveToPhotos": @"photo.on.rectangle",
+            @"longPressEnabled": @"hand.tap.fill",
+            @"longVideoKey": @"record.circle.fill",
+            @"longPressDuration": @"timer",
+            @"hapticVideoIntensity": @"waveform",
+            @"hapticVideoDuration": @"clock",
+            @"useVolumeButtons": @"camera.rotate",
+            @"doubleCameraKey": @"arrow.up.arrow.down.circle.fill",
+            @"hapticFrontIntensity": @"waveform",
+            @"hapticFrontDuration": @"clock",
+            @"hapticBackIntensity": @"waveform",
+            @"hapticBackDuration": @"clock",
+            @"cameraPosition": @"camera.fill",
+            @"hidePrivacyIndicator": @"eye.slash.fill",
+        };
+    });
+    return map[key];
 }
 
 - (double)axs_yincamera_sliderValueForSpecifier:(PSSpecifier *)specifier {
     id value = [self readPreferenceValue:specifier];
-    return [value isKindOfClass:[NSNumber class]] ? [value doubleValue] : 0.0;
+    if ([value isKindOfClass:[NSNumber class]]) return [value doubleValue];
+    // longPressDuration 经 readPreferenceValue 统一返回 NSString，这里兼容字符串。
+    if ([value isKindOfClass:[NSString class]]) return [(NSString *)value doubleValue];
+    return 0.0;
 }
 
 - (void)axs_yincamera_setSliderValue:(double)value specifier:(PSSpecifier *)specifier {

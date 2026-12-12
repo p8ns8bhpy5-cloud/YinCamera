@@ -1,4 +1,5 @@
 #import "AxsYinCameraSliderCell.h"
+#import "AxsYinCameraTheme.h"
 #import <UIKit/UIKit.h>
 
 @interface AxsYinCameraSliderCell ()
@@ -13,6 +14,8 @@
     self = [super initWithStyle:UITableViewCellStyleDefault reuseIdentifier:identifier specifier:specifier];
     if (self) {
         _slider = [[UISlider alloc] initWithFrame:CGRectZero];
+        _slider.minimumTrackTintColor = axs_yincamera_themeColor();
+        _slider.maximumTrackTintColor = [UIColor systemFillColor];
         [_slider addTarget:self action:@selector(axs_yincamera_sliderMoved:)
           forControlEvents:UIControlEventValueChanged];
         [_slider addTarget:self action:@selector(axs_yincamera_sliderCommitted:)
@@ -20,11 +23,14 @@
         [self.contentView addSubview:_slider];
 
         _valueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightRegular];
-        _valueLabel.textColor = [UIColor secondaryLabelColor];
-        _valueLabel.textAlignment = NSTextAlignmentRight;
+        _valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        _valueLabel.textColor = axs_yincamera_themeColor();
+        _valueLabel.backgroundColor = axs_yincamera_themeTintBackground();
+        _valueLabel.textAlignment = NSTextAlignmentCenter;
+        _valueLabel.layer.cornerRadius = 9.0;
+        _valueLabel.layer.masksToBounds = YES;
         _valueLabel.adjustsFontSizeToFitWidth = YES;
-        _valueLabel.minimumScaleFactor = 0.6;
+        _valueLabel.minimumScaleFactor = 0.7;
         [self.contentView addSubview:_valueLabel];
 
         self.textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -46,17 +52,36 @@
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+
     CGFloat width = CGRectGetWidth(self.contentView.bounds);
     CGFloat height = CGRectGetHeight(self.contentView.bounds);
-    CGFloat available = MAX(0.0, width - 32.0);
-    CGFloat valueWidth = MIN(58.0, available * 0.28);
-    CGFloat titleWidth = MIN(124.0, available * 0.34);
-    CGFloat sliderX = 16.0 + titleWidth + 8.0;
-    CGFloat valueX = MAX(sliderX, width - 16.0 - valueWidth);
-    self.textLabel.frame = CGRectMake(16.0, 0, titleWidth, height);
-    self.slider.frame = CGRectMake(sliderX, MAX(0.0, (height - 31.0) / 2.0),
-                                  MAX(0.0, valueX - 8.0 - sliderX), 31.0);
-    self.valueLabel.frame = CGRectMake(valueX, 0, valueWidth, height);
+    if (width <= 0 || height <= 0) return;
+
+    // 若控制器给 cell.imageView 设置了 SF 图标，显式固定图标位置，标题从图标右侧开始。
+    CGFloat iconSize = 24.0;
+    CGFloat iconX = 16.0;
+    CGFloat titleX = 16.0;
+    if (self.imageView.image) {
+        self.imageView.frame = CGRectMake(iconX, (height - iconSize) / 2.0, iconSize, iconSize);
+        titleX = iconX + iconSize + 8.0;
+    }
+
+    CGFloat valueW = 56.0;
+    CGFloat valueH = 22.0;
+    CGFloat gap = 10.0;
+    CGFloat titleMaxW = 118.0;
+
+    CGSize titleSize = [self.textLabel sizeThatFits:CGSizeMake(titleMaxW, height)];
+    CGFloat titleW = MIN(MAX(titleSize.width, 0.0), titleMaxW);
+
+    CGFloat valueX = width - 16.0 - valueW;
+    CGFloat sliderX = titleX + titleW + gap;
+    CGFloat sliderW = MAX(0.0, valueX - gap - sliderX);
+
+    self.textLabel.frame = CGRectMake(titleX, 0, titleW, height);
+    self.valueLabel.frame = CGRectMake(valueX, (height - valueH) / 2.0, valueW, valueH);
+    self.valueLabel.layer.cornerRadius = valueH / 2.0;
+    self.slider.frame = CGRectMake(sliderX, (height - 31.0) / 2.0, sliderW, 31.0);
 }
 
 - (double)axs_yincamera_step {
