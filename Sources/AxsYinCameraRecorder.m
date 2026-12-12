@@ -48,6 +48,14 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 // pendingCameraSwitch = 本次 removeInput/addInput 导致旧分段收尾，delegate 回调里需立即续录。
 @property (nonatomic, assign) NSInteger sessionCameraPosition;
 @property (nonatomic, assign) BOOL pendingCameraSwitch;
+
+// 相册/文件夹二选一保存（见实现处注释）。
+- (void)axs_yincamera_saveVideoToLibrary:(NSURL *)url
+                              completion:(void (^)(BOOL success))completion;
+- (void)axs_yincamera_performSaveVideo:(NSURL *)url
+                            completion:(void (^)(BOOL success))completion;
+- (void)axs_yincamera_saveToPhotosAndCleanup:(NSURL *)url
+                                cleanupURLs:(NSArray<NSURL *> *)cleanupURLs;
 @end
 
 @implementation AxsYinCameraRecorder
@@ -446,33 +454,65 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 
 #pragma mark - 相册（best-effort，失败不影响文件落盘）
 
-- (void)axs_yincamera_saveVideoToLibrary:(NSURL *)url {
-    if (![self axs_yincamera_cfgBool:@"saveToPhotos" def:NO]) return;
+// 保存到系统相册。completion 在相册写入结束后回调（success=是否成功）；
+// 未开启 saveToPhotos 时直接回调 NO（调用方据此走“仅文件夹”分支，不做清理）。
+- (void)axs_yincamera_saveVideoToLibrary:(NSURL *)url
+                              completion:(void (^)(BOOL success))completion {
+    if (![self axs_yincamera_cfgBool:@"saveToPhotos" def:NO]) {
+        if (completion) completion(NO);
+        return;
+    }
     @try {
         PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatus];
         if (status == PHAuthorizationStatusNotDetermined) {
             [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus s) {
                 if (s == PHAuthorizationStatusAuthorized || s == PHAuthorizationStatusLimited) {
-                    [self axs_yincamera_performSaveVideo:url];
+                    [self axs_yincamera_performSaveVideo:url completion:completion];
+                } else {
+                    if (completion) completion(NO);
                 }
             }];
         } else if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
-            [self axs_yincamera_performSaveVideo:url];
+            [self axs_yincamera_performSaveVideo:url completion:completion];
+        } else {
+            if (completion) completion(NO);
         }
-    } @catch (__unused NSException *e) {}
+    } @catch (__unused NSException *e) {
+        if (completion) completion(NO);
+    }
 }
 
-- (void)axs_yincamera_performSaveVideo:(NSURL *)url {
+- (void)axs_yincamera_performSaveVideo:(NSURL *)url
+                            completion:(void (^)(BOOL success))completion {
     // 保存前校验：文件必须存在、非空、可读，避免 PHPhotosError 3303（资源无效/已删除）。
     NSFileManager *fm = [NSFileManager defaultManager];
     NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
     unsigned long long size = [attrs fileSize];
     if (![fm fileExistsAtPath:url.path] || size == 0) {
+        if (completion) completion(NO);
         return;
     }
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
         [PHAssetCreationRequest creationRequestForAssetFromVideoAtFileURL:url];
-    } completionHandler:nil];
+    } completionHandler:^(BOOL success, NSError *error) {
+        if (completion) completion(success);
+    }];
+}
+
+// 相册模式（saveToPhotos=YES）专用：把视频存入系统相册，确认成功后删除本次录像在
+// /var/mobile/Media/Camera 下的全部产物（主文件 + 多段碎片 + 合并临时文件），实现
+// “只留相册、文件夹不留文件”。必须在 success 回调里删：creationRequest 是异步复制，
+// 提前删除源文件会触发 PHPhotosError 3303。保存失败/未授权时不删，保留文件夹文件兜底，
+// 避免丢视频（正常成功路径下文件夹最终为空）。
+- (void)axs_yincamera_saveToPhotosAndCleanup:(NSURL *)url
+                                cleanupURLs:(NSArray<NSURL *> *)cleanupURLs {
+    [self axs_yincamera_saveVideoToLibrary:url completion:^(BOOL success) {
+        if (!success) return;  // 失败保留源文件，用户仍可在 Filza 取回
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSURL *u in cleanupURLs) {
+            if (u) [fm removeItemAtURL:u error:nil];
+        }
+    }];
 }
 
 #pragma mark - 反馈 / 状态广播
@@ -1020,12 +1060,22 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
         return;
     }
 
+    // 本次录像的保存模式与产物清单：
+    //  photoMode=YES（开“保存到系统相册”）→ 相册成功后删除下列全部文件，Camera 文件夹不留；
+    //  photoMode=NO（默认，仅文件夹）→ 不存相册、不删除，文件保留在 Camera。
+    BOOL photoMode = [self axs_yincamera_cfgBool:@"saveToPhotos" def:NO];
+    NSMutableArray<NSURL *> *cleanupURLs = [NSMutableArray arrayWithArray:valid];
+
     // 单段：这是最常见的正常录像路径，直接保存，不做任何合并（避免自合并失败）。
     if (valid.count == 1) {
         NSURL *finalURL = valid.firstObject;
         axs_yincamera_chownToMobile(finalURL.path);
         self.currentVideoURL = finalURL;
-        [self axs_yincamera_saveVideoToLibrary:finalURL];
+        if (photoMode) {
+            [self axs_yincamera_saveToPhotosAndCleanup:finalURL cleanupURLs:cleanupURLs];
+        } else {
+            [self axs_yincamera_saveVideoToLibrary:finalURL completion:nil];
+        }
         self.videoFinalizing = NO;
         [self axs_yincamera_teardownSession];
         return;
@@ -1060,12 +1110,19 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
     NSURL *tmpURL = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:tmpName]];
     // 最终产物路径（唯一文件名，带毫秒时间戳）。
     NSURL *finalURL = [self axs_yincamera_outputURLForType:@"video" ext:@"mov"];
+    // 合并临时文件与最终产物也纳入“相册成功后清理”清单（文件夹模式下不删，保持原行为）。
+    [cleanupURLs addObject:tmpURL];
+    [cleanupURLs addObject:finalURL];
 
     AVAssetExportSession *exporter =
         [AVAssetExportSession exportSessionWithAsset:composition
                                           presetName:AVAssetExportPresetPassthrough];
     if (!exporter) {
-        [self axs_yincamera_saveVideoToLibrary:valid.firstObject];
+        if (photoMode) {
+            [self axs_yincamera_saveToPhotosAndCleanup:valid.firstObject cleanupURLs:cleanupURLs];
+        } else {
+            [self axs_yincamera_saveVideoToLibrary:valid.firstObject completion:nil];
+        }
         self.videoFinalizing = NO;
         [self axs_yincamera_teardownSession];
         return;
@@ -1087,15 +1144,33 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
                 if (moved) {
                     axs_yincamera_chownToMobile(finalURL.path);
                     self.currentVideoURL = finalURL;
-                    [self axs_yincamera_saveVideoToLibrary:finalURL];
+                    if (photoMode) {
+                        [self axs_yincamera_saveToPhotosAndCleanup:finalURL cleanupURLs:cleanupURLs];
+                    } else {
+                        [self axs_yincamera_saveVideoToLibrary:finalURL completion:nil];
+                    }
                 } else {
-                    [self axs_yincamera_saveVideoToLibrary:tmpURL];
+                    // move 失败：相册模式保存 tmpURL，成功后由 cleanup 统一删除（不能在此立即删，
+                    // 否则相册异步复制尚未完成会触发 3303）；文件夹模式不存相册，可立即清理 tmp。
+                    if (photoMode) {
+                        [self axs_yincamera_saveToPhotosAndCleanup:tmpURL cleanupURLs:cleanupURLs];
+                    } else {
+                        [self axs_yincamera_saveVideoToLibrary:tmpURL completion:nil];
+                        [fm2 removeItemAtURL:tmpURL error:nil];
+                    }
                 }
             } else {
-                [self axs_yincamera_saveVideoToLibrary:valid.firstObject];
+                if (photoMode) {
+                    [self axs_yincamera_saveToPhotosAndCleanup:valid.firstObject cleanupURLs:cleanupURLs];
+                } else {
+                    [self axs_yincamera_saveVideoToLibrary:valid.firstObject completion:nil];
+                }
             }
-            // 仅清理临时合并文件；原始分段一律保留，避免异步相册保存竞态与用户数据丢失。
-            [fm2 removeItemAtURL:tmpURL error:nil];
+            // 文件夹模式：合并成功时 tmpURL 已被 move 走（此处删除为 no-op）；导出失败时清理残留。
+            // 相册模式：tmpURL 已纳入 cleanupURLs，等相册 success 回调后统一删除，避免竞态。
+            if (!photoMode) {
+                [fm2 removeItemAtURL:tmpURL error:nil];
+            }
             self.videoFinalizing = NO;
             [self axs_yincamera_teardownSession];
         });

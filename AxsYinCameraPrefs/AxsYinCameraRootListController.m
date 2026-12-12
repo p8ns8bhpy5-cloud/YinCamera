@@ -9,6 +9,10 @@
 
 @interface AxsYinCameraRootListController () <AxsYinCameraSliderCellHandler>
 @property (nonatomic, strong) AxsYinCameraHeaderView *axs_headerView;
+// “在 Filza 中打开录像文件夹”行：仅在“保存到系统相册”关闭（文件落文件夹）时显示。
+@property (nonatomic, strong) PSSpecifier *axs_filzaSpecifier;
+- (BOOL)axs_yincamera_saveToPhotosEnabled;
+- (void)axs_yincamera_syncFilzaRowAnimated:(BOOL)animated;
 @end
 
 @implementation AxsYinCameraRootListController
@@ -30,6 +34,13 @@
     self.view.tintColor = axs_yincamera_themeColor();
     self.table.tintColor = axs_yincamera_themeColor();
     [self axs_yincamera_installHeader];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 每次进入面板都对齐一次 Filza 行（此时 table 已完成首次加载，增删行安全），
+    // 覆盖从其他入口改动“保存到相册”的情况；无动画，避免首屏闪动。
+    [self axs_yincamera_syncFilzaRowAnimated:NO];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -214,6 +225,64 @@
         [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
         [self reloadSpecifiers];
+        return;
+    }
+
+    // “保存到系统相册”切换后，联动显示/隐藏 Filza 录像文件夹入口。
+    if ([key isEqualToString:@"saveToPhotos"]) {
+        [self axs_yincamera_syncFilzaRowAnimated:YES];
+    }
+}
+
+#pragma mark - Filza 入口随“保存到相册”开关联动显隐
+
+// 读取“保存到系统相册”当前值（优先用已加载 specifier 的默认值兜底）。
+- (BOOL)axs_yincamera_saveToPhotosEnabled {
+    PSSpecifier *saveSpec = nil;
+    for (PSSpecifier *s in self.specifiers) {
+        if ([[s propertyForKey:@"key"] isEqualToString:@"saveToPhotos"]) {
+            saveSpec = s;
+            break;
+        }
+    }
+    id value = saveSpec ? [self readPreferenceValue:saveSpec]
+                        : axs_yincamera_readPreferences()[@"saveToPhotos"];
+    if (value == nil) value = @NO;
+    return [value boolValue];
+}
+
+// 对齐 Filza 行：关闭相册（文件落 Camera 文件夹）→ 显示；开启相册（文件夹不留文件）→ 隐藏。
+- (void)axs_yincamera_syncFilzaRowAnimated:(BOOL)animated {
+    // 每次都从当前数组按 key 重新查找，兼容 reloadSpecifiers 重建数组的情况；
+    // 数组里已移除时回退到缓存的 specifier 模板（用于重新 insert）。
+    PSSpecifier *filza = nil;
+    for (PSSpecifier *s in self.specifiers) {
+        if ([[s propertyForKey:@"key"] isEqualToString:@"filzaCameraFolder"]) {
+            filza = s;
+            break;
+        }
+    }
+    if (!filza) filza = self.axs_filzaSpecifier;
+    if (!filza) return;
+    self.axs_filzaSpecifier = filza;
+
+    BOOL shouldShow = ![self axs_yincamera_saveToPhotosEnabled];
+    BOOL currentlyShown = [self.specifiers containsObject:filza];
+    if (shouldShow && !currentlyShown) {
+        PSSpecifier *anchor = nil;
+        for (PSSpecifier *s in self.specifiers) {
+            if ([[s propertyForKey:@"key"] isEqualToString:@"saveToPhotos"]) {
+                anchor = s;
+                break;
+            }
+        }
+        if (anchor) {
+            [self insertSpecifier:filza afterSpecifier:anchor animated:animated];
+        } else {
+            [self addSpecifier:filza animated:animated];
+        }
+    } else if (!shouldShow && currentlyShown) {
+        [self removeSpecifier:filza animated:animated];
     }
 }
 

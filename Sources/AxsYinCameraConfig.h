@@ -19,7 +19,10 @@
 // 配置键约定（面板与采集引擎共用同一套键名；面板是唯一写入方）。
 //
 // enabled            BOOL    总开关（默认 NO）
-// saveToPhotos       BOOL    保存到系统相册（默认 NO；关闭时仅落盘 /var/mobile/Media/Camera）
+// saveToPhotos       BOOL    保存位置二选一（默认 NO）：
+//                            NO  = 仅落盘 /var/mobile/Media/Camera（Filza 可见，面板显示 Filza 入口）；
+//                            YES = 仅存系统相册，相册写入成功后删除 Camera 下本次产物（文件夹不留），
+//                                  保存失败/未授权时保留文件夹文件兜底。
 // cameraPosition     0/1     0 后置（默认） / 1 前置；下次录像的默认摄像头，
 //                            录像中双击临时切换不会改写该值
 // useVolumeButtons   BOOL    【v5.10.10 起面板移除开关，代码固定 YES】双击切摄像头；旧持久化值忽略，停用请把 doubleCameraKey 设为 none
