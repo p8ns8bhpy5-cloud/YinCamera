@@ -2,44 +2,88 @@
 #import "AxsYinCameraConfig.h"
 #import "AxsYinCameraRecorder.h"
 #import "AxsYinCameraTrace.h"
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 // =============================================================================
 //  录像时隐藏系统隐私指示器（iOS14+ 绿点=摄像头 / 橙点=麦克风）
 //
-//  iOS17 链路（依据 MTACS/iOS-17-Runtime-Headers 与 17.6.1 反汇编核对）：
-//    SBSensorActivityDataProvider（核心数据源，SpringBoard）
+//  iOS17 链路（依据 MTACS/iOS-17-Runtime-Headers 核对）：
+//    SBSensorActivityDataProvider（数据源，SpringBoard）
 //        ├─> SBRecordingIndicatorManager（状态机：缓存归因集合、决定显隐）
-//        │      └─ _setIndicatorVisible:atLocation:
-//        │             ├─ 独立窗/灵动岛：SBRecordingIndicatorViewController
-//        │             └─ 状态栏：STUIStatusBarSensorActivityView（内部 portal
-//        │                        投影 SBRecordingIndicatorViewController 的视图）
+//        │      ├─ _setIndicatorVisible:atLocation:
+//        │      └─ 持有 3 个 SBRecordingIndicatorViewController：
+//        │             _recordingIndicatorViewController（独立窗）
+//        │             _recordingIndicatorViewControllerSystemAperturePortal（灵动岛）
+//        │             _recordingIndicatorViewControllerUIKitStatusBarPortal（状态栏 portal）
+//        │             每个 VC 持有 _indicatorView / _indicatorContainerView，
+//        │             状态栏 STUIStatusBarSensorActivityView / _UIStatusBarSensorActivityView
+//        │             内部用 _UIPortalView 投影这些 VC 的源视图。
 //        └─> SBControlCenterController → CCUISensorActivityDataProvider
-//                                          （控制中心顶部“相机/麦克风”列表的纯 UI 容器）
+//                                          （控制中心顶部“相机/麦克风”列表）
 //
-//  【v5.10.6 重要修正】
-//  v5.10.5 曾 hook SBSensorActivityDataProvider 的 getter 与 Manager 的
-//  setIndicatorVisible: 等状态方法。实测会污染 Manager 内部缓存的“上一次活跃
-//  集合”（a1[14]），导致 activityDidChange 的 isEqualToSet: 判定失效、状态机
-//  停滞：录像结束后再开相机绿点不恢复、关开关也不恢复，respring 后又因系统
-//  状态服务器残留归因而常亮。
+//  【v5.10.7 关键修正：从“被动等系统调用”改为“主动控制 + 被动兜底”】
+//  v5.10.6 只 hook 了 VC 的两个公开 updateIndicatorVisibility:，真机日志显示
+//  整个录像过程该方法几乎不被调用（真实显隐走私有
+//  _updateIndicatorVisibilityWithSpringAnimation: 或直接操作 layer/alpha）。
+//  当“先打开过系统相机 App”、指示器视图已存在且系统状态机认为无需刷新时，
+//  录像开始不会触发任何被 hook 的方法，绿点保持显示（首次录像隐藏失效，
+//  第二次录像状态机被重新驱动才隐藏）。
 //
-//  本版改为【只在最终视觉层干预，绝不碰数据源与状态机】：
-//    1) SBRecordingIndicatorViewController.updateIndicatorVisibility:
-//       （系统自己在控制中心弹出时也是调它隐藏圆点，属安全视觉入口）
-//    2) STUIStatusBarSensorActivityView / _UIStatusBarSensorActivityView 的
-//       setHidden:（状态栏独立渲染路径兜底；用 class_addMethod 安全覆盖，
-//       避免方法继承自 UIView 时 method_setImplementation 误改全局 UIView）
-//    3) CCUISensorActivityDataProvider 的两个 getter（纯 UI 数据容器，不参与
-//       系统状态机，只影响控制中心顶部列表）
+//  本版三层保证：
+//   1) 主动：KVO 监听 Recorder.isVideoRecording，状态翻转即在主线程枚举所有
+//      指示器 VC（Manager ivar + 遍历 window/rootVC/childVC/视图 responder），
+//      主动调用系统隐藏入口并强制源视图 hidden/alpha，延迟多次兜底覆盖延迟创建；
+//   2) 被动：hook VC 全部显隐入口（含私有 spring 动画）+ 状态栏容器 setHidden:
+//      + 控制中心数据 getter，录像期间系统任何重新显示都被强制改回隐藏；
+//   3) 诊断：纯观察 hook Manager 的 init / activityDidChange /
+//      _setIndicatorVisible:atLocation:（只记录、绝不改参数/返回值/ivar），
+//      用于定位“相机 App 切后台绿点不消失”是状态机未更新还是视觉层未执行。
 //
-//  所有 hook 仅在“开关开启 且 正在录像”时把视觉结果强制为隐藏，其余时刻原样
-//  透传；系统状态机（数据源、Manager ivar、归因缓存）完全不被修改，因此录像
-//  结束 / 关闭开关后下一次相机状态变化即可自然恢复，无需 respring。
+//  【绝不重蹈 v5.10.5 污染状态机的覆辙】
+//  不 hook SBSensorActivityDataProvider 的 getter 返回空集合，不修改 Manager
+//  状态方法的参数或 ivar；Manager 观察 hook 先调原 IMP 再只读记录。所有主动
+//  视图操作只作用于 UIView 的 hidden/alpha（视觉层），系统状态机完全不受影响，
+//  因此录像结束 / 关闭开关后下一次相机状态变化即可自然恢复。
 //
-//  纯 runtime method_setImplementation / class_addMethod，不引用 MSHookMessageEx、
-//  不链接 substrate。所有安装与回调均 @try 容错，任何异常都退化为“不隐藏”。
+//  纯 runtime method_setImplementation / class_addMethod，不引用
+//  MSHookMessageEx、不链接 substrate。所有安装与回调均 @try 容错，任何异常
+//  都退化为“不隐藏 / 透传”，绝不影响 SpringBoard。
 // =============================================================================
+
+#pragma mark - 类名 / ivar 常量
+
+static NSString *const kAxsClsIndicatorVC = @"SBRecordingIndicatorViewController";
+static NSString *const kAxsClsIndicatorView = @"SBRecordingIndicatorView";
+static NSString *const kAxsClsStatusBarSensorViewST = @"STUIStatusBarSensorActivityView";
+static NSString *const kAxsClsStatusBarSensorViewUI = @"_UIStatusBarSensorActivityView";
+static NSString *const kAxsClsManager = @"SBRecordingIndicatorManager";
+static NSString *const kAxsClsCCProvider = @"CCUISensorActivityDataProvider";
+
+// Manager 持有的 3 个指示器 VC ivar（iOS17 头文件确认，运行时动态查找，缺失跳过）。
+static NSArray<NSString *> *axs_yincamera_managerVCIvars(void) {
+    static NSArray *arr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        arr = @[
+            @"_recordingIndicatorViewController",
+            @"_recordingIndicatorViewControllerSystemAperturePortal",
+            @"_recordingIndicatorViewControllerUIKitStatusBarPortal",
+        ];
+    });
+    return arr;
+}
+
+// VC 内部源视图 ivar。
+static NSArray<NSString *> *axs_yincamera_vcViewIvars(void) {
+    static NSArray *arr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        arr = @[@"_indicatorView", @"_indicatorContainerView"];
+    });
+    return arr;
+}
 
 #pragma mark - 抑制判定（开关 + 录像状态）
 
@@ -108,10 +152,321 @@ static void axs_yincamera_indicatorNoteHit(NSString *tag) {
                       tag, axs_yincamera_indicatorSuppressed());
 }
 
-#pragma mark - bridge
+#pragma mark - Manager 实例捕获（weak，纯观察）
 
-// 纯 UI 数据容器 getter：录像中把控制中心列表的活跃集合/最近对象替换为空。
-// 仅用于 CCUISensorActivityDataProvider（不碰 SBSensorActivityDataProvider）。
+// 捕获到的 SBRecordingIndicatorManager 实例（weak，不延长其生命周期）。
+static NSHashTable *axs_yincamera_managerSet(void) {
+    static NSHashTable *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSHashTable weakObjectsHashTable]; });
+    return set;
+}
+
+static void axs_yincamera_captureManager(id mgr) {
+    if (!mgr) return;
+    @try {
+        Class mgrCls = NSClassFromString(kAxsClsManager);
+        if (mgrCls && [mgr isKindOfClass:mgrCls]) {
+            @synchronized (axs_yincamera_managerSet()) {
+                [axs_yincamera_managerSet() addObject:mgr];
+            }
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+#pragma mark - 主动控制：枚举所有指示器 VC / 视图
+
+// 递归遍历视图树：通过 nextResponder 找 VC，并收集状态栏传感器容器视图。
+static void axs_yincamera_walkViewTree(UIView *view,
+                                       NSMutableArray *vcs,
+                                       NSMutableArray *views,
+                                       Class vcCls,
+                                       Class indicatorViewCls,
+                                       Class stCls,
+                                       Class uiCls) {
+    if (!view) return;
+    @try {
+        id responder = view.nextResponder;
+        if (vcCls && [responder isKindOfClass:vcCls] && ![vcs containsObject:responder]) {
+            [vcs addObject:responder];
+        }
+        if ((indicatorViewCls && [view isKindOfClass:indicatorViewCls]) ||
+            (stCls && [view isKindOfClass:stCls]) ||
+            (uiCls && [view isKindOfClass:uiCls])) {
+            if (![views containsObject:view]) [views addObject:view];
+        }
+    } @catch (__unused NSException *e) {}
+    for (UIView *sub in view.subviews) {
+        axs_yincamera_walkViewTree(sub, vcs, views, vcCls, indicatorViewCls, stCls, uiCls);
+    }
+}
+
+// 收集当前所有指示器 VC 与状态栏容器视图：
+//  来源 1：已捕获 Manager 的 3 个 VC ivar（最精准）；
+//  来源 2：遍历所有 window（含各 UIWindowScene）的 rootVC / childVC / 视图 responder。
+static void axs_yincamera_collectIndicatorObjects(NSMutableArray **outVCs,
+                                                 NSMutableArray **outViews) {
+    NSMutableArray *vcs = [NSMutableArray array];
+    NSMutableArray *views = [NSMutableArray array];
+
+    Class vcCls = NSClassFromString(kAxsClsIndicatorVC);
+    Class indicatorViewCls = NSClassFromString(kAxsClsIndicatorView);
+    Class stCls = NSClassFromString(kAxsClsStatusBarSensorViewST);
+    Class uiCls = NSClassFromString(kAxsClsStatusBarSensorViewUI);
+
+    // 来源 1：Manager ivar
+    @try {
+        for (id mgr in axs_yincamera_managerSet().allObjects) {
+            Class mgrCls = object_getClass(mgr);
+            for (NSString *ivarName in axs_yincamera_managerVCIvars()) {
+                Ivar iv = class_getInstanceVariable(mgrCls, ivarName.UTF8String);
+                if (!iv) continue;
+                id vc = object_getIvar(mgr, iv);
+                if (vc && vcCls && [vc isKindOfClass:vcCls] && ![vcs containsObject:vc]) {
+                    [vcs addObject:vc];
+                }
+            }
+        }
+    } @catch (__unused NSException *e) {}
+
+    // 来源 2：window 枚举
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    @try {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    @try {
+        [windows addObjectsFromArray:[UIApplication sharedApplication].windows];
+    } @catch (__unused NSException *e) {}
+
+    NSMutableSet *seenWindows = [NSMutableSet set];
+    for (UIWindow *w in windows) {
+        if (!w || [seenWindows containsObject:w]) continue;
+        [seenWindows addObject:w];
+
+        @try {
+            NSMutableArray<UIViewController *> *stack = [NSMutableArray array];
+            if (w.rootViewController) [stack addObject:w.rootViewController];
+            while (stack.count) {
+                UIViewController *vc = stack.lastObject;
+                [stack removeLastObject];
+                if (!vc) continue;
+                if (vcCls && [vc isKindOfClass:vcCls] && ![vcs containsObject:vc]) {
+                    [vcs addObject:vc];
+                }
+                [stack addObjectsFromArray:vc.childViewControllers];
+            }
+            axs_yincamera_walkViewTree(w, vcs, views, vcCls, indicatorViewCls, stCls, uiCls);
+        } @catch (__unused NSException *e) {}
+    }
+
+    if (outVCs) *outVCs = vcs;
+    if (outViews) *outViews = views;
+}
+
+#pragma mark - 视图原始状态记录（关联对象，恢复时还原）
+
+static const void *kAxsOrigHiddenKey = &kAxsOrigHiddenKey;
+static const void *kAxsOrigAlphaKey = &kAxsOrigAlphaKey;
+
+static void axs_yincamera_saveViewOriginal(UIView *v) {
+    if (!v) return;
+    @try {
+        if (objc_getAssociatedObject(v, kAxsOrigHiddenKey)) return;  // 已记录
+        objc_setAssociatedObject(v, kAxsOrigHiddenKey, @(v.hidden),
+                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, kAxsOrigAlphaKey, @(v.alpha),
+                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } @catch (__unused NSException *e) {}
+}
+
+static void axs_yincamera_restoreViewOriginal(UIView *v) {
+    if (!v) return;
+    @try {
+        NSNumber *h = objc_getAssociatedObject(v, kAxsOrigHiddenKey);
+        NSNumber *a = objc_getAssociatedObject(v, kAxsOrigAlphaKey);
+        if (h) v.hidden = h.boolValue;
+        if (a) v.alpha = a.floatValue;
+        objc_setAssociatedObject(v, kAxsOrigHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, kAxsOrigAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } @catch (__unused NSException *e) {}
+}
+
+#pragma mark - 诊断 dump
+
+static void axs_yincamera_dumpIndicatorState(NSArray *vcs, NSArray *views) {
+    @try {
+        NSMutableArray *desc = [NSMutableArray array];
+        Class vcCls = NSClassFromString(kAxsClsIndicatorVC);
+        for (id vc in vcs) {
+            unsigned long long state = 0;
+            Ivar stateIvar = class_getInstanceVariable(object_getClass(vc), "_indicatorState");
+            if (stateIvar) state = (unsigned long long)object_getIvar(vc, stateIvar);
+            UIView *iv = nil;
+            Ivar ivIvar = class_getInstanceVariable(object_getClass(vc), "_indicatorView");
+            if (ivIvar) iv = object_getIvar(vc, ivIvar);
+            [desc addObject:[NSString stringWithFormat:@"%@(state=%llu,viewHidden=%d,alpha=%.2f)",
+                             NSStringFromClass(object_getClass(vc)), state,
+                             iv.hidden, iv.alpha]];
+        }
+        axs_yincamera_log(@"[indicator] 主动隐藏 dump：VC=%lu [%@] 容器视图=%lu",
+                          (unsigned long)vcs.count,
+                          desc.count ? [desc componentsJoinedByString:@"; "] : @"无",
+                          (unsigned long)views.count);
+    } @catch (__unused NSException *e) {}
+}
+
+#pragma mark - Manager 状态只读诊断
+
+// 安全调用 Manager 的 bool getter（isIndicatorVisible / isIndicatorVisibleAtStatusBarLocation）。
+static BOOL axs_yincamera_managerBoolGetter(id mgr, SEL sel) {
+    @try {
+        if (mgr && [mgr respondsToSelector:sel]) {
+            return ((BOOL (*)(id, SEL))objc_msgSend)(mgr, sel);
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+// 主动隐藏时 dump 捕获到的 Manager 状态机缓存，用于区分“系统仍认为相机活跃”
+// （数据源/守护进程未释放）与“状态机已清空但视觉层未隐藏”。
+static void axs_yincamera_dumpManagers(NSString *phase) {
+    @try {
+        NSMutableArray *desc = [NSMutableArray array];
+        for (id mgr in axs_yincamera_managerSet().allObjects) {
+            NSUInteger activeCount = 0;
+            Ivar iv = class_getInstanceVariable(object_getClass(mgr),
+                                                "_activeCameraAndMicrophoneActivityAttributions");
+            NSSet *set = iv ? object_getIvar(mgr, iv) : nil;
+            if ([set isKindOfClass:[NSSet class]]) activeCount = set.count;
+            BOOL vis = axs_yincamera_managerBoolGetter(mgr, @selector(isIndicatorVisible));
+            BOOL visStatus = axs_yincamera_managerBoolGetter(mgr,
+                                                             @selector(isIndicatorVisibleAtStatusBarLocation));
+            [desc addObject:[NSString stringWithFormat:@"活跃归因=%lu 可见=%d 状态栏可见=%d",
+                             (unsigned long)activeCount, vis, visStatus]];
+        }
+        if (desc.count) {
+            axs_yincamera_log(@"[indicator] 主动隐藏时 Manager[%@]: %@",
+                              phase, [desc componentsJoinedByString:@"; "]);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+#pragma mark - 主动应用（隐藏 / 恢复）
+
+// 必须在主线程调用；内部自动切主线程。
+static void axs_yincamera_applyIndicatorHidden(BOOL hidden) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            axs_yincamera_applyIndicatorHidden(hidden);
+        });
+        return;
+    }
+
+    BOOL suppressed = axs_yincamera_indicatorSuppressed();
+    if (hidden && !suppressed) return;  // 状态已翻转，无需再隐藏
+
+    NSMutableArray *vcs = nil;
+    NSMutableArray *views = nil;
+    axs_yincamera_collectIndicatorObjects(&vcs, &views);
+
+    if (hidden) {
+        for (id vc in vcs) {
+            @try {
+                // 1) 走系统正规可见性入口（会经过本插件 bridge，suppressed 时强制 NO）。
+                if ([vc respondsToSelector:@selector(updateIndicatorVisibility:)]) {
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(
+                        vc, @selector(updateIndicatorVisibility:), NO);
+                }
+                // 2) 直接强制源视图不可见，覆盖系统动画/状态机未刷新的时序。
+                Class vcCls = object_getClass(vc);
+                for (NSString *ivarName in axs_yincamera_vcViewIvars()) {
+                    Ivar iv = class_getInstanceVariable(vcCls, ivarName.UTF8String);
+                    if (!iv) continue;
+                    UIView *sub = object_getIvar(vc, iv);
+                    if ([sub isKindOfClass:[UIView class]]) {
+                        axs_yincamera_saveViewOriginal(sub);
+                        sub.hidden = YES;
+                        sub.alpha = 0.0;
+                    }
+                }
+            } @catch (NSException *e) {
+                axs_yincamera_log(@"[indicator] 主动隐藏 VC 异常: %@", e.reason);
+            }
+        }
+        // 3) 状态栏 portal 容器视图兜底。
+        for (UIView *v in views) {
+            @try {
+                axs_yincamera_saveViewOriginal(v);
+                v.hidden = YES;
+                v.alpha = 0.0;
+            } @catch (__unused NSException *e) {}
+        }
+        axs_yincamera_dumpIndicatorState(vcs, views);
+        axs_yincamera_dumpManagers(@"隐藏");
+    } else {
+        // 恢复：还原我们主动改过的视图；VC 走一次系统可见性入口让其按当前真实状态刷新。
+        for (id vc in vcs) {
+            @try {
+                Class vcCls = object_getClass(vc);
+                for (NSString *ivarName in axs_yincamera_vcViewIvars()) {
+                    Ivar iv = class_getInstanceVariable(vcCls, ivarName.UTF8String);
+                    if (!iv) continue;
+                    UIView *sub = object_getIvar(vc, iv);
+                    if ([sub isKindOfClass:[UIView class]]) {
+                        axs_yincamera_restoreViewOriginal(sub);
+                    }
+                }
+                if ([vc respondsToSelector:@selector(updateIndicatorVisibility:)]) {
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(
+                        vc, @selector(updateIndicatorVisibility:), YES);
+                }
+            } @catch (__unused NSException *e) {}
+        }
+        for (UIView *v in views) {
+            @try { axs_yincamera_restoreViewOriginal(v); } @catch (__unused NSException *e) {}
+        }
+        axs_yincamera_log(@"[indicator] 主动恢复完成：VC=%lu 容器视图=%lu",
+                          (unsigned long)vcs.count, (unsigned long)views.count);
+    }
+}
+
+// 录像状态翻转后的主动应用 + 延迟兜底（覆盖指示器 window/VC 延迟创建）。
+static void axs_yincamera_handleRecordingStateChange(BOOL recording) {
+    if (recording) {
+        axs_yincamera_applyIndicatorHidden(YES);
+        for (NSNumber *delay in @[@0.2, @0.6, @1.2, @2.0]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                          dispatch_get_main_queue(), ^{
+                @try {
+                    if (axs_yincamera_indicatorSuppressed()) {
+                        axs_yincamera_applyIndicatorHidden(YES);
+                    }
+                } @catch (__unused NSException *e) {}
+            });
+        }
+    } else {
+        axs_yincamera_applyIndicatorHidden(NO);
+        for (NSNumber *delay in @[@0.3, @1.0]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                          dispatch_get_main_queue(), ^{
+                @try {
+                    if (!axs_yincamera_indicatorSuppressed()) {
+                        axs_yincamera_applyIndicatorHidden(NO);
+                    }
+                } @catch (__unused NSException *e) {}
+            });
+        }
+    }
+}
+
+#pragma mark - bridge：对象 getter（控制中心数据容器）
+
 static id axs_yincamera_indicatorObjectGetterBridge(id self, SEL _cmd) {
     IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
     id real = orig ? ((id (*)(id, SEL))orig)(self, _cmd) : nil;
@@ -123,32 +478,99 @@ static id axs_yincamera_indicatorObjectGetterBridge(id self, SEL _cmd) {
     return real;
 }
 
-// “可见性”语义 setter（updateIndicatorVisibility:）：参数 visible，录像中强制 NO。
+#pragma mark - bridge：可见性 setter（VC 显隐入口，bool 参数）
+
 static void axs_yincamera_indicatorVisibleBridge(id self, SEL _cmd, BOOL visible) {
     axs_yincamera_indicatorNoteHit([NSString stringWithFormat:@"%@.%@",
                                     NSStringFromClass(object_getClass(self)),
                                     NSStringFromSelector(_cmd)]);
+    BOOL originalVisible = visible;
+    BOOL suppressed = axs_yincamera_indicatorSuppressed();
+    if (suppressed) visible = NO;
     IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
-    if (axs_yincamera_indicatorSuppressed()) visible = NO;
-    if (orig) ((void (*)(id, SEL, BOOL))orig)(self, _cmd, visible);
+    if (orig) {
+        ((void (*)(id, SEL, BOOL))orig)(self, _cmd, visible);
+    }
+    // 诊断：记录系统本来想设置的值与最终值，定位相机后台/首次录像时序。
+    axs_yincamera_log(@"[indicator] VC显隐 %@ 原始=%d 抑制=%d 最终=%d",
+                      NSStringFromSelector(_cmd), originalVisible, suppressed, visible);
 }
 
-// “隐藏”语义 setter（UIView setHidden:）：参数 hidden，录像中强制 YES。
+#pragma mark - bridge：UIView setHidden:（状态栏容器）
+
 static void axs_yincamera_indicatorHiddenBridge(id self, SEL _cmd, BOOL hidden) {
     axs_yincamera_indicatorNoteHit([NSString stringWithFormat:@"%@.%@",
                                     NSStringFromClass(object_getClass(self)),
                                     NSStringFromSelector(_cmd)]);
+    BOOL originalHidden = hidden;
+    BOOL suppressed = axs_yincamera_indicatorSuppressed();
+    if (suppressed) hidden = YES;
     IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
-    if (axs_yincamera_indicatorSuppressed()) hidden = YES;
-    if (orig) ((void (*)(id, SEL, BOOL))orig)(self, _cmd, hidden);
+    if (orig) {
+        ((void (*)(id, SEL, BOOL))orig)(self, _cmd, hidden);
+    }
+    if (originalHidden != hidden) {
+        axs_yincamera_log(@"[indicator] 容器setHidden %@ 原始=%d 最终=%d",
+                          NSStringFromClass(object_getClass(self)), originalHidden, hidden);
+    }
+}
+
+#pragma mark - bridge：Manager 纯观察（init 捕获 / 数据源更新 / 显隐决策）
+
+// -[SBRecordingIndicatorManager initWithWindowScene:]
+static id axs_yincamera_managerInitBridge(id self, SEL _cmd, id scene) {
+    IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
+    id result = orig ? ((id (*)(id, SEL, id))orig)(self, _cmd, scene) : self;
+    axs_yincamera_captureManager(result ?: self);
+    return result;
+}
+
+// -[SBRecordingIndicatorManager activityDidChangeForSensorActivityDataProvider:]
+static void axs_yincamera_managerActivityBridge(id self, SEL _cmd, id provider) {
+    IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
+    if (orig) {
+        ((void (*)(id, SEL, id))orig)(self, _cmd, provider);
+    }
+    @try {
+        axs_yincamera_captureManager(self);
+        NSUInteger activeCount = 0;
+        Ivar iv = class_getInstanceVariable(object_getClass(self),
+                                            "_activeCameraAndMicrophoneActivityAttributions");
+        NSSet *set = iv ? object_getIvar(self, iv) : nil;
+        if ([set isKindOfClass:[NSSet class]]) activeCount = set.count;
+        BOOL vis = axs_yincamera_managerBoolGetter(self, @selector(isIndicatorVisible));
+        BOOL visStatus = axs_yincamera_managerBoolGetter(self,
+                                                           @selector(isIndicatorVisibleAtStatusBarLocation));
+        axs_yincamera_log(@"[indicator] Manager数据源更新：活跃归因=%lu 可见=%d 状态栏可见=%d",
+                          (unsigned long)activeCount, vis, visStatus);
+    } @catch (__unused NSException *e) {}
+}
+
+// -[SBRecordingIndicatorManager _setIndicatorVisible:atLocation:]（纯观察，不改参数）
+static void axs_yincamera_managerSetVisibleBridge(id self, SEL _cmd, BOOL visible, NSUInteger location) {
+    IMP orig = axs_yincamera_lookupIndicatorOrig(self, _cmd);
+    if (orig) {
+        ((void (*)(id, SEL, BOOL, NSUInteger))orig)(self, _cmd, visible, location);
+    }
+    @try {
+        axs_yincamera_captureManager(self);
+        BOOL vis = axs_yincamera_managerBoolGetter(self, @selector(isIndicatorVisible));
+        BOOL visStatus = axs_yincamera_managerBoolGetter(self,
+                                                         @selector(isIndicatorVisibleAtStatusBarLocation));
+        axs_yincamera_log(@"[indicator] Manager决策显隐：入参visible=%d location=%lu → 缓存可见=%d 状态栏=%d",
+                          visible, (unsigned long)location, vis, visStatus);
+    } @catch (__unused NSException *e) {}
 }
 
 #pragma mark - 目标清单与安装
 
 typedef NS_ENUM(NSInteger, AxsIndicatorHookKind) {
     AxsIndicatorHookObjectGetter = 0,  // 返回空集合/nil
-    AxsIndicatorHookVisible = 1,        // visible 参数，强制 NO
-    AxsIndicatorHookHidden = 2,         // hidden 参数，强制 YES
+    AxsIndicatorHookVisible = 1,      // bool visible 参数，强制 NO
+    AxsIndicatorHookHidden = 2,        // bool hidden 参数，强制 YES
+    AxsIndicatorHookManagerInit = 3,  // Manager init，捕获实例
+    AxsIndicatorHookManagerActivity = 4, // Manager 数据源更新，纯观察
+    AxsIndicatorHookManagerSetVisible = 5, // Manager 显隐决策，纯观察
 };
 
 static NSArray<NSDictionary *> *axs_yincamera_indicatorTargets(void) {
@@ -156,25 +578,34 @@ static NSArray<NSDictionary *> *axs_yincamera_indicatorTargets(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         targets = @[
-            // 1) 圆点视图（独立窗 / 状态栏 portal / 灵动岛 portal 共用的最终渲染入口）
-            @{@"cls": @"SBRecordingIndicatorViewController",
+            // 1) 圆点视图 VC 的全部显隐入口（公开 + 私有 spring 动画）。
+            @{@"cls": kAxsClsIndicatorVC,
               @"sel": @"updateIndicatorVisibility:", @"kind": @(AxsIndicatorHookVisible)},
-            @{@"cls": @"SBRecordingIndicatorViewController",
+            @{@"cls": kAxsClsIndicatorVC,
               @"sel": @"updateIndicatorVisibilityWithFastFadeAnimation:", @"kind": @(AxsIndicatorHookVisible)},
+            @{@"cls": kAxsClsIndicatorVC,
+              @"sel": @"_updateIndicatorVisibilityWithSpringAnimation:", @"kind": @(AxsIndicatorHookVisible)},
 
-            // 2) 状态栏传感器圆点容器（SystemStatusUI，iOS17 新状态栏）。
+            // 2) 状态栏传感器圆点容器（SystemStatusUI / UIKitCore 双路径）。
             //    setHidden: 继承自 UIView，安装时用 class_addMethod 安全覆盖，避免改全局 UIView。
-            @{@"cls": @"STUIStatusBarSensorActivityView",
+            @{@"cls": kAxsClsStatusBarSensorViewST,
               @"sel": @"setHidden:", @"kind": @(AxsIndicatorHookHidden)},
-            //    旧 UIKit 状态栏路径兜底（类存在才挂）。
-            @{@"cls": @"_UIStatusBarSensorActivityView",
+            @{@"cls": kAxsClsStatusBarSensorViewUI,
               @"sel": @"setHidden:", @"kind": @(AxsIndicatorHookHidden)},
 
-            // 3) 控制中心顶部“相机/麦克风”列表的纯 UI 数据容器（ControlCenterUI.framework）
-            @{@"cls": @"CCUISensorActivityDataProvider",
+            // 3) 控制中心顶部“相机/麦克风”列表的纯 UI 数据容器。
+            @{@"cls": kAxsClsCCProvider,
               @"sel": @"activeSensorActivityData", @"kind": @(AxsIndicatorHookObjectGetter)},
-            @{@"cls": @"CCUISensorActivityDataProvider",
+            @{@"cls": kAxsClsCCProvider,
               @"sel": @"mostRecentSensorActivityData", @"kind": @(AxsIndicatorHookObjectGetter)},
+
+            // 4) Manager 纯观察（捕获实例 + 诊断状态机决策，不修改任何状态）。
+            @{@"cls": kAxsClsManager,
+              @"sel": @"initWithWindowScene:", @"kind": @(AxsIndicatorHookManagerInit)},
+            @{@"cls": kAxsClsManager,
+              @"sel": @"activityDidChangeForSensorActivityDataProvider:", @"kind": @(AxsIndicatorHookManagerActivity)},
+            @{@"cls": kAxsClsManager,
+              @"sel": @"_setIndicatorVisible:atLocation:", @"kind": @(AxsIndicatorHookManagerSetVisible)},
         ];
     });
     return targets;
@@ -196,11 +627,22 @@ static BOOL axs_yincamera_hookIndicatorOne(Class cls, SEL sel, AxsIndicatorHookK
         if (map[key]) return YES;  // 已安装
 
         IMP origIMP = method_getImplementation(method);
-        IMP bridge = (kind == AxsIndicatorHookObjectGetter)
-            ? (IMP)axs_yincamera_indicatorObjectGetterBridge
-            : (kind == AxsIndicatorHookVisible)
-                ? (IMP)axs_yincamera_indicatorVisibleBridge
-                : (IMP)axs_yincamera_indicatorHiddenBridge;
+        IMP bridge = NULL;
+        switch (kind) {
+            case AxsIndicatorHookObjectGetter:
+                bridge = (IMP)axs_yincamera_indicatorObjectGetterBridge; break;
+            case AxsIndicatorHookVisible:
+                bridge = (IMP)axs_yincamera_indicatorVisibleBridge; break;
+            case AxsIndicatorHookHidden:
+                bridge = (IMP)axs_yincamera_indicatorHiddenBridge; break;
+            case AxsIndicatorHookManagerInit:
+                bridge = (IMP)axs_yincamera_managerInitBridge; break;
+            case AxsIndicatorHookManagerActivity:
+                bridge = (IMP)axs_yincamera_managerActivityBridge; break;
+            case AxsIndicatorHookManagerSetVisible:
+                bridge = (IMP)axs_yincamera_managerSetVisibleBridge; break;
+        }
+        if (!bridge) return NO;
 
         BOOL added = class_addMethod(cls, sel, bridge, method_getTypeEncoding(method));
         if (!added) {
@@ -257,6 +699,12 @@ static NSUInteger axs_yincamera_attemptIndicatorInstall(void) {
     return retryable;
 }
 
+#pragma mark - KVO：监听录像状态翻转，主动触发隐藏/恢复
+
+@interface AxsYinCameraIndicatorHook ()
+@property (nonatomic, assign) BOOL axs_yincamera_kvoInstalled;
+@end
+
 @implementation AxsYinCameraIndicatorHook
 
 + (instancetype)axs_yincamera_shared {
@@ -264,6 +712,41 @@ static NSUInteger axs_yincamera_attemptIndicatorInstall(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ instance = [[self alloc] init]; });
     return instance;
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if ([keyPath isEqualToString:@"axs_yincamera_isVideoRecording"]) {
+        id newValue = change[NSKeyValueChangeNewKey];
+        BOOL recording = [newValue respondsToSelector:@selector(boolValue)]
+            ? [newValue boolValue] : NO;
+        axs_yincamera_handleRecordingStateChange(recording);
+    } else {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    }
+}
+
+- (void)axs_yincamera_installKVO {
+    if (self.axs_yincamera_kvoInstalled) return;
+    self.axs_yincamera_kvoInstalled = YES;
+    @try {
+        AxsYinCameraRecorder *recorder = [AxsYinCameraRecorder axs_yincamera_sharedRecorder];
+        [recorder addObserver:self
+                    forKeyPath:@"axs_yincamera_isVideoRecording"
+                       options:NSKeyValueObservingOptionNew
+                       context:NULL];
+        axs_yincamera_log(@"[indicator] 已监听录像状态翻转（KVO）");
+        // 安装时若已在录像（极端时序），立即补一次主动隐藏。
+        if (recorder.axs_yincamera_isVideoRecording) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                axs_yincamera_handleRecordingStateChange(YES);
+            });
+        }
+    } @catch (NSException *e) {
+        axs_yincamera_log(@"[indicator] KVO 安装异常: %@", e.reason);
+    }
 }
 
 - (void)axs_yincamera_install {
@@ -288,6 +771,9 @@ static NSUInteger axs_yincamera_attemptIndicatorInstall(void) {
             }
             axs_yincamera_log(@"[indicator] 隐私指示器 hook 安装流程结束");
         });
+
+        // KVO 与类加载无关，立即安装（Recorder 单例 init 不启动相机，安全）。
+        [self axs_yincamera_installKVO];
     });
 }
 
