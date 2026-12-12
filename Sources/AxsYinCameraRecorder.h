@@ -15,8 +15,6 @@
 @property (atomic, assign, readonly) BOOL axs_yincamera_isVideoRecording;
 
 // 录像开关：开始 / 停止（内部做双进程 owner 互斥与孤儿会话自愈）。
-- (void)axs_yincamera_startVideo;
-- (void)axs_yincamera_stopVideo;
 - (void)axs_yincamera_toggleVideo;
 
 // 切换前后摄像头（会话运行中热切换，录像中也可用；仅临时翻转当前会话，不修改偏好默认摄像头）。

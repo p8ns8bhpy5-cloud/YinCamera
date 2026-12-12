@@ -1,7 +1,6 @@
 #import "AxsYinCameraRootListController.h"
 #import "AxsYinCameraPreferences.h"
 #import "AxsYinCameraCommon.h"
-#import "AxsYinCameraTrace.h"
 #import "AxsYinCameraSliderCell.h"
 #import "AxsYinCameraTheme.h"
 #import "AxsYinCameraHeaderView.h"
@@ -277,20 +276,19 @@
     dispatch_once(&onceToken, ^{
         map = @{
             @"enabled": @"power.circle.fill",
-            @"saveToPhotos": @"photo.on.rectangle",
-            @"longPressEnabled": @"hand.tap.fill",
+            @"cameraPosition": @"camera.fill",
             @"longVideoKey": @"record.circle.fill",
             @"longPressDuration": @"timer",
             @"hapticVideoIntensity": @"waveform",
             @"hapticVideoDuration": @"clock",
-            @"useVolumeButtons": @"camera.rotate",
             @"doubleCameraKey": @"arrow.up.arrow.down.circle.fill",
             @"hapticFrontIntensity": @"waveform",
             @"hapticFrontDuration": @"clock",
             @"hapticBackIntensity": @"waveform",
             @"hapticBackDuration": @"clock",
-            @"cameraPosition": @"camera.fill",
             @"hidePrivacyIndicator": @"eye.slash.fill",
+            @"saveToPhotos": @"photo.on.rectangle",
+            @"filzaCameraFolder": @"folder.fill",
         };
     });
     return map[key];
@@ -330,6 +328,55 @@
         message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark - Filza 直达（替代路径文字说明）
+
+// 点击“在 Filza 中打开…”按钮：用 Filza 官方 URL scheme 直达指定目录/文件。
+// 官方格式：filza://view/<绝对路径>（等价 filza://<绝对路径>）。
+- (void)axs_yincamera_openFilza:(PSSpecifier *)specifier {
+    NSString *path = [specifier propertyForKey:@"filzaPath"];
+    if (path.length == 0) return;
+
+    // 录像目录在首次录像前可能尚未创建，跳转前尝试补齐（设置进程以 mobile 运行，可写 Media）。
+    if ([path isEqualToString:@"/var/mobile/Media/Camera"]) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:path
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+    }
+
+    // 官方示例 filza://view/Applications/Filza.app：view 后直接跟“不带前导斜杠”的路径，
+    // 因此先去掉绝对路径开头的 “/”，避免拼出 filza://view//var/... 双斜杠。
+    NSString *relative = [path hasPrefix:@"/"] ? [path substringFromIndex:1] : path;
+    NSString *encoded = [relative stringByAddingPercentEncodingWithAllowedCharacters:
+                         [NSCharacterSet URLPathAllowedCharacterSet]] ?: relative;
+    NSArray<NSString *> *candidates = @[
+        [NSString stringWithFormat:@"filza://view/%@", encoded],
+        [NSString stringWithFormat:@"filza://%@", encoded],
+    ];
+    [self axs_yincamera_openFilzaURLs:candidates index:0];
+}
+
+// 依次尝试两种 scheme 写法；都无法打开（通常是未安装 Filza）时弹提示。
+- (void)axs_yincamera_openFilzaURLs:(NSArray<NSString *> *)urls index:(NSUInteger)index {
+    if (index >= urls.count) {
+        [self axs_yincamera_showAlertTitle:@"无法打开 Filza"
+                                    message:@"未检测到 Filza，或该路径无法访问。请确认已安装 Filza 后重试。"];
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:urls[index]];
+    if (!url) {
+        [self axs_yincamera_openFilzaURLs:urls index:index + 1];
+        return;
+    }
+    [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
+        if (!success) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self axs_yincamera_openFilzaURLs:urls index:index + 1];
+            });
+        }
+    }];
 }
 
 @end

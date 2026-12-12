@@ -9,10 +9,6 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>通用</string>
-			<key>footerText</key>
-			<string>总开关关闭时，所有音量键手势与后台录像均不生效。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -26,26 +22,28 @@
 			<key>default</key>
 			<false/>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>选择摄像头</string>
+			<key>action</key>
+			<string>axs_yincamera_chooseValue:</string>
+			<key>key</key>
+			<string>cameraPosition</string>
+			<key>defaults</key>
+			<string>com.axs.yincamera</string>
+			<key>choiceKind</key>
+			<string>camera</string>
+			<key>default</key>
+			<integer>0</integer>
+		</dict>
 
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>长按录像 · 音量键</string>
-			<key>footerText</key>
-			<string>按住绑定的音量键达到设定时长即开始录像，再次长按停止；触发时间范围 0.3~3.0 秒。振动强度拖到 0 关闭，90% 以上叠加系统强振动。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>启用音量键长按</string>
-			<key>key</key>
-			<string>longPressEnabled</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<true/>
+			<string>音量键手势</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -128,27 +126,6 @@
 			<real>0.01</real>
 			<key>valueKind</key>
 			<string>seconds</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>双击切换摄像头 · 音量键</string>
-			<key>footerText</key>
-			<string>仅录像进行中生效：双击绑定键临时切换前/后摄像头，录像不中断并按方向振动；未录像时双击不动作。强度拖到 0 关闭该方向振动，90% 以上叠加系统强振动。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>启用音量键双击</string>
-			<key>key</key>
-			<string>useVolumeButtons</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>default</key>
-			<true/>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -259,34 +236,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>摄像头</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>选择摄像头</string>
-			<key>action</key>
-			<string>axs_yincamera_chooseValue:</string>
-			<key>key</key>
-			<string>cameraPosition</string>
-			<key>defaults</key>
-			<string>com.axs.yincamera</string>
-			<key>choiceKind</key>
-			<string>camera</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>footerText</key>
-			<string>选择后置或前置摄像头；录像过程中切换会立即热切换，空闲时切换会在下次录像生效。</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>隐私保护</string>
-			<key>footerText</key>
-			<string>录像中自动隐藏状态栏绿色摄像头点、橙色麦克风点及控制中心“正在使用相机/麦克风”提示，停止录像后恢复系统显示。</string>
+			<string>隐私与存储</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -300,13 +250,6 @@
 			<key>default</key>
 			<true/>
 		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>存储</string>
-		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
@@ -318,17 +261,18 @@
 			<string>com.axs.yincamera</string>
 			<key>default</key>
 			<false/>
-			<key>footerText</key>
-			<string>打开：录像同时保存到系统相册。关闭：不写入相册，仅保存到文件夹 /var/mobile/Media/Camera（可用 Filza 查看）。</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
-			<string>PSGroupCell</string>
+			<string>PSButtonCell</string>
 			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>摄隐 v5.10.9 · 日志 /var/mobile/Library/YinCamera.log</string>
+			<string>在 Filza 中打开录像文件夹</string>
+			<key>action</key>
+			<string>axs_yincamera_openFilza:</string>
+			<key>key</key>
+			<string>filzaCameraFolder</string>
+			<key>filzaPath</key>
+			<string>/var/mobile/Media/Camera</string>
 		</dict>
 	</array>
 </dict>

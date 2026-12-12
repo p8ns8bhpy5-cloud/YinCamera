@@ -1,6 +1,6 @@
 Package: com.axs.yincamera
 Name: 摄隐
-Version: 5.10.9
+Version: 5.10.10
 Architecture: iphoneos-arm64
 Description: 摄隐 - 后台/锁屏静默录像插件。音量键长按开始/停止录像（触发时长可自定义），录像中双击切换前后摄像头，带振动反馈，可保存到系统相册或指定文件夹。
 Maintainer: Axs

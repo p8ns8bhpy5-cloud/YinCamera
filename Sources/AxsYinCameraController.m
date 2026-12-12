@@ -121,26 +121,16 @@ static void axs_yincamera_installVolumeHooks(void) {
 
     BOOL enabled = [axs_yincamera_readPreferences()[@"enabled"] boolValue];
     if (!enabled) {
-        axs_yincamera_log(@"[hook] 总开关未开启，暂不安装音量键 hook");
         return;
     }
-
-    NSMutableArray<NSString *> *hit = [NSMutableArray array];
-    NSMutableArray<NSString *> *miss = [NSMutableArray array];
 
     // 1) iOS17 新硬件 API：SBVolumeHardwareButtonActions（带 modifiers 参数）。
     //    v5.8.1 起只 hook 两个“按下(Down)”方法。长按到点即触发一次并复位，不依赖松开；
     //    绝不 hook PressUp/Release 系列（iOS17 上它们是系统音量状态机内部方法，hook 会注销）。
     Class hw = NSClassFromString(@"SBVolumeHardwareButtonActions");
     if (hw) {
-        if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeIncreasePressDownWithModifiers:), YES))
-            [hit addObject:@"SBVolumeHardwareButtonActions.volumeIncreasePressDownWithModifiers:"];
-        else [miss addObject:@"SBVolumeHardwareButtonActions.volumeIncreasePressDownWithModifiers:"];
-        if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeDecreasePressDownWithModifiers:), YES))
-            [hit addObject:@"SBVolumeHardwareButtonActions.volumeDecreasePressDownWithModifiers:"];
-        else [miss addObject:@"SBVolumeHardwareButtonActions.volumeDecreasePressDownWithModifiers:"];
-    } else {
-        [miss addObject:@"SBVolumeHardwareButtonActions(类不存在)"];
+        axs_yincamera_hookVolumeMethod(hw, @selector(volumeIncreasePressDownWithModifiers:), YES);
+        axs_yincamera_hookVolumeMethod(hw, @selector(volumeDecreasePressDownWithModifiers:), YES);
     }
 
     // 2) 旧 API：SBVolumeControl / VolumeControl 的 increase/decreaseVolumePressed（无参）。
@@ -152,12 +142,11 @@ static void axs_yincamera_installVolumeHooks(void) {
     ];
     for (NSString *clsName in oldClasses) {
         Class cls = NSClassFromString(clsName);
-        if (!cls) { [miss addObject:[NSString stringWithFormat:@"%@(类不存在)", clsName]]; continue; }
+        if (!cls) continue;
         for (NSString *selName in downSelectors) {
             SEL sel = NSSelectorFromString(selName);
             if (class_getInstanceMethod(cls, sel)) {
-                if (axs_yincamera_hookVolumeMethod(cls, sel, NO))
-                    [hit addObject:[NSString stringWithFormat:@"%@.%@", clsName, selName]];
+                axs_yincamera_hookVolumeMethod(cls, sel, NO);
             }
         }
     }
@@ -177,15 +166,12 @@ static void axs_yincamera_installVolumeHooks(void) {
         [candidates enumerateKeysAndObjectsUsingBlock:^(NSString *selName, NSNumber *dir, BOOL *stop) {
             SEL sel = NSSelectorFromString(selName);
             if (class_getInstanceMethod(sb, sel)) {
-                if (axs_yincamera_hookVolumeMethod(sb, sel, YES))
-                    [hit addObject:[NSString stringWithFormat:@"SpringBoard.%@", selName]];
+                axs_yincamera_hookVolumeMethod(sb, sel, YES);
             }
         }];
     }
 
     axs_yincamera_volumeHookInstalled = YES;
-    axs_yincamera_log(@"[hook] 音量键 hook 命中 %lu 个: %@", (unsigned long)hit.count, hit);
-    if (miss.count) axs_yincamera_log(@"[hook] 音量键未命中 %lu 个: %@", (unsigned long)miss.count, miss);
 }
 
 #pragma mark - Darwin 通知：配置变更补装 hook / 采集前守护进程保活
@@ -200,7 +186,7 @@ static void axs_yincamera_notifyObserver(CFNotificationCenterRef center, void *o
     if ([note isEqualToString:AxsYinCameraPreferencesChanged]) {
         if (isSB && !axs_yincamera_volumeHookInstalled) {
             @try { axs_yincamera_installVolumeHooks(); }
-            @catch (NSException *e) { axs_yincamera_log(@"[hook] 补装音量键异常: %@", e.reason); }
+            @catch (__unused NSException *e) {}
         }
         return;
     }
@@ -210,7 +196,7 @@ static void axs_yincamera_notifyObserver(CFNotificationCenterRef center, void *o
     if ([note isEqualToString:AxsYinCameraNotifyEnsureHook]) {
         if (isDaemon) {
             @try { [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_rescan]; }
-            @catch (NSException *e) { axs_yincamera_log(@"[MS-hook] 通知触发 rescan 异常: %@", e.reason); }
+            @catch (__unused NSException *e) {}
         }
         return;
     }
@@ -227,7 +213,6 @@ static void axs_yincamera_installNotifications(void) {
                                         (__bridge CFStringRef)name, NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     }
-    axs_yincamera_log(@"[notify] 已注册 %lu 个通知", (unsigned long)names.count);
 }
 
 @implementation AxsYinCameraController
@@ -239,29 +224,21 @@ static void axs_yincamera_installNotifications(void) {
             BOOL isSB = axs_yincamera_isSpringBoardProc();
             BOOL isDaemon = axs_yincamera_isDaemonProc();
 
-            // 分段容错：任一段失败只丢该段功能并写日志，绝不影响宿主进程启动。
+            // 分段容错：任一段失败只丢该段功能（@catch 吞掉异常），绝不影响宿主进程启动。
             @try {
                 [AxsYinCameraConfig axs_yincamera_shared];
                 axs_yincamera_installNotifications();
-            } @catch (NSException *e) {
-                axs_yincamera_log(@"[install] 通知注册段异常: %@", e.reason);
-            }
+            } @catch (__unused NSException *e) {}
 
             if (isSB) {
                 @try { axs_yincamera_installVolumeHooks(); }
-                @catch (NSException *e) { axs_yincamera_log(@"[install] 音量键挂接段异常: %@", e.reason); }
+                @catch (__unused NSException *e) {}
                 // 录像时隐藏状态栏绿点/橙点与控制中心相机/麦克风提示（内部自带类延迟加载重试）。
                 @try { [[AxsYinCameraIndicatorHook axs_yincamera_shared] axs_yincamera_install]; }
-                @catch (NSException *e) { axs_yincamera_log(@"[install] 隐私指示器挂接段异常: %@", e.reason); }
-                axs_yincamera_log(@"[install] 摄隐已注入 SpringBoard（录像 + 手势进程）");
+                @catch (__unused NSException *e) {}
             } else if (isDaemon) {
                 @try { [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_install]; }
-                @catch (NSException *e) { axs_yincamera_log(@"[install] 守护进程 hook 段异常: %@", e.reason); }
-                axs_yincamera_log(@"[install] 摄隐已注入守护进程 %@（服务端保活）",
-                                   axs_yincamera_processName());
-            } else {
-                axs_yincamera_log(@"[install] 摄隐注入未识别进程 %@（仅注册通知）",
-                                  axs_yincamera_processName());
+                @catch (__unused NSException *e) {}
             }
         }
     });

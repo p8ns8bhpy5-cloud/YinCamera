@@ -22,9 +22,9 @@
 // saveToPhotos       BOOL    保存到系统相册（默认 NO；关闭时仅落盘 /var/mobile/Media/Camera）
 // cameraPosition     0/1     0 后置（默认） / 1 前置；下次录像的默认摄像头，
 //                            录像中双击临时切换不会改写该值
-// useVolumeButtons   BOOL    启用音量键双击（默认 YES；只控制双击，不影响长按）
+// useVolumeButtons   BOOL    【v5.10.10 起面板移除开关，代码固定 YES】双击切摄像头；旧持久化值忽略，停用请把 doubleCameraKey 设为 none
 // doubleCameraKey    string  双击“切换摄像头”绑定键：up（默认）/ down / none
-// longPressEnabled   BOOL    启用音量键长按（默认 YES）
+// longPressEnabled   BOOL    【v5.10.10 起面板移除开关，代码固定 YES】长按录像；旧持久化值忽略，停用请把 longVideoKey 设为 none
 // longPressDuration  double  长按触发秒数，面板文本输入，clamp 0.3~3.0（默认 1.0）
 // longVideoKey       string  长按“录像开关”绑定键：down（默认）/ up / none
 // 振动按场景独立配置（面板已无全局开关；某场景强度设为 0 即该场景静默）。

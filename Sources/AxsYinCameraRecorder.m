@@ -2,7 +2,6 @@
 #import "AxsYinCameraConfig.h"
 #import "AxsYinCameraPreferences.h"
 #import "AxsYinCameraAudioHook.h"
-#import "AxsYinCameraTrace.h"
 #import "AxsYinCameraCommon.h"
 #import <UIKit/UIKit.h>
 #import <Photos/Photos.h>
@@ -18,7 +17,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     @try {
         chown(path.fileSystemRepresentation, 501, 501);
     } @catch (NSException *e) {
-        axs_yincamera_log(@"[path] 归属修正失败 %@: %@", path, e.reason);
     }
 }
 
@@ -67,17 +65,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     self = [super init];
     if (self) {
         _sessionQueue = dispatch_queue_create("com.axs.yincamera.session", DISPATCH_QUEUE_SERIAL);
-        // 捕获并记录 AVFoundation 会话运行时错误（startRunning 静默失败时的唯一错误来源）
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(axs_yincamera_sessionRuntimeError:)
-                                                     name:AVCaptureSessionRuntimeErrorNotification
-                                                   object:nil];
-        // v10.1 新增：会话被打断是独立于运行时错误的另一条通道，带打断原因码——
-        // startRunning 静默失败但错误通知不发时，打断通知可能给出真正的系统策略原因。
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(axs_yincamera_sessionInterrupted:)
-                                                     name:AVCaptureSessionWasInterruptedNotification
-                                                   object:nil];
         // v13：打断结束后自动续录（对标 SneakyCam 的中断恢复机制）。
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(axs_yincamera_sessionInterruptionEnded:)
@@ -104,7 +91,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                         clean[AxsYinCameraStateVideo] = @NO;
                         clean[AxsYinCameraStateVideoOwner] = @(0);
                         [clean writeToFile:AxsYinCameraStatePath atomically:YES];
-                        axs_yincamera_log(@"[video] 启动自愈：清理孤儿录像状态(owner pid=%d 已退出)", (int)owner);
                     }
                 }
             } @catch (__unused NSException *e) {}
@@ -113,35 +99,10 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     return self;
 }
 
-- (void)axs_yincamera_sessionRuntimeError:(NSNotification *)note {
-    AVCaptureSession *session = note.object;
-    if (![self axs_yincamera_ownsSession:session]) return;   // 只关心本引擎会话
-    NSError *error = note.userInfo[AVCaptureSessionErrorKey];
-    if (error) {
-        axs_yincamera_log(@"[session] 运行时错误: code=%ld domain=%@ desc=%@ userInfo=%@",
-            (long)error.code, error.domain, error.localizedDescription, note.userInfo);
-    } else {
-        axs_yincamera_log(@"[session] 运行时错误通知（无 NSError）: userInfo=%@", note.userInfo);
-    }
-}
-
-- (void)axs_yincamera_sessionInterrupted:(NSNotification *)note {
-    AVCaptureSession *session = note.object;
-    if (![self axs_yincamera_ownsSession:session]) return;
-    // 常见 reason：0=无 1=视频不可用 2=音频不可用 3=视频不可恢复中断（被系统策略打断）
-    // 4=音频不可恢复中断 5=其他后台应用优先占用。落日志可定位"被谁/为何打断"。
-    NSNumber *reason = note.userInfo[AVCaptureSessionInterruptionReasonKey];
-    axs_yincamera_log(@"[session] 会话被打断: reason=%@ userInfo=%@", reason, note.userInfo);
-    if (self.axs_yincamera_isVideoRecording) {
-        axs_yincamera_log(@"[video] 录像中被系统打断——分段已保留，等待中断结束自动续录");
-    }
-}
-
 // v13：中断结束 → 续录新分段（电影输出已被系统自动收尾，会话若仍 running 直接续）。
 - (void)axs_yincamera_sessionInterruptionEnded:(NSNotification *)note {
     AVCaptureSession *session = note.object;
     if (![self axs_yincamera_ownsSession:session]) return;
-    axs_yincamera_log(@"[session] 会话中断结束");
     dispatch_async(self.sessionQueue, ^{
         if (!self.axs_yincamera_isVideoRecording || !self.session || !self.movieOutput) return;
         if (self.movieOutput.isRecording) return;   // 已在录制，无需续
@@ -154,11 +115,8 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             // 避免把尚未写完的路径提前计入合并列表。
             self.currentSegmentURL = url;
             [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
-            axs_yincamera_log(@"[video] 中断结束，续录新分段（已完成 %lu 段）: %@",
-                (unsigned long)self.videoSegments.count, url.path);
             [self axs_yincamera_broadcastState];
         } else {
-            axs_yincamera_log(@"[video] 中断结束但会话无法重新 running，等待下次触发");
         }
     });
 }
@@ -189,10 +147,8 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 
 - (BOOL)axs_yincamera_ensureVideoPermission {
     AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
-    axs_yincamera_log(@"[perm] 相机权限状态=%ld（0未决定 1受限 2拒绝 3已授权）", (long)status);
     if (status == AVAuthorizationStatusAuthorized) return YES;
     if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
-        axs_yincamera_log(@"[perm] 相机权限被拒绝/限制，请到 设置→隐私与安全性→相机 检查");
         return NO;
     }
     __block BOOL granted = NO;
@@ -205,17 +161,14 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     if (!granted) {
         // SpringBoard 无法可靠弹出系统权限框，回调可能永远不来。
         // 不再因此放弃：继续尝试搭建会话，让 deviceInput 的真实错误说话。
-        axs_yincamera_log(@"[perm] 相机权限请求 5 秒无响应，仍尝试搭建会话");
     }
     return YES;
 }
 
 - (BOOL)axs_yincamera_ensureAudioPermission {
     AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-    axs_yincamera_log(@"[perm] 麦克风权限状态=%ld", (long)status);
     if (status == AVAuthorizationStatusAuthorized) return YES;
     if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
-        axs_yincamera_log(@"[perm] 麦克风权限被拒绝/限制，请到 设置→隐私与安全性→麦克风 检查");
         return NO;
     }
     __block BOOL granted = NO;
@@ -226,7 +179,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     }];
     dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
     if (!granted) {
-        axs_yincamera_log(@"[perm] 麦克风权限请求 5 秒无响应，仍尝试激活音频会话");
     }
     return YES;
 }
@@ -275,12 +227,10 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             // v5.8.4：startRunning 后 AVCaptureSession 可能已重新配置音频会话，
             // 这里再确保一次“录音中允许触觉”，并读回实际值供真机诊断。
             if ([tag hasPrefix:@"video"]) {
-                [self axs_yincamera_ensureHapticsAllowedAndReadBack];
+                [self axs_yincamera_ensureHapticsAllowed];
             }
-            if (attempt > 1) axs_yincamera_log(@"[%@] 第 %d 次尝试进入 running 成功", tag, attempt);
             return YES;
         }
-        axs_yincamera_log(@"[%@] startRunning 第 %d 次未进入 running（错误码见 [session] 行）", tag, attempt);
         [NSThread sleepForTimeInterval:0.5];
     }
     return NO;
@@ -291,7 +241,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     CMTime duration = CMTimeMake(1, (int32_t)fps);
     NSError *error = nil;
     if (![device lockForConfiguration:&error]) {
-        axs_yincamera_log(@"[fps] lockForConfiguration 失败: %@", error.localizedDescription);
         return;
     }
     BOOL supported = NO;
@@ -318,7 +267,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
         float level = (float)[self axs_yincamera_cfgDouble:@"torchLevel" def:0.5];
         level = MAX(0.1f, MIN(1.0f, level));
         [device setTorchModeOnWithLevel:level error:&error];
-        if (error) axs_yincamera_log(@"[torch] 开启失败: %@", error.localizedDescription);
     }
     [device unlockForConfiguration];
 }
@@ -343,7 +291,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     NSError *error = nil;
     [session setCategory:category withOptions:options error:&error];
     if (error) {
-        axs_yincamera_log(@"[audio] setCategory 失败: %@", error.localizedDescription);
         return NO;
     }
     // v5.8.3 关键修复：AVAudioSession 默认 allowHapticsAndSystemSoundsDuringRecording=NO，
@@ -352,34 +299,17 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     // 这里在激活会话前显式打开，允许录像进行中播放触觉反馈（iOS13+，部署目标 15.0）。
     if ([session respondsToSelector:
             @selector(setAllowHapticsAndSystemSoundsDuringRecording:error:)]) {
-        NSError *hapticErr = nil;
-        BOOL hapticAllowed =
-            [session setAllowHapticsAndSystemSoundsDuringRecording:YES error:&hapticErr];
-        axs_yincamera_log(@"[audio] 允许录音中振动/系统声音=%@%@",
-                          hapticAllowed ? @"YES" : @"NO",
-                          hapticErr ? [NSString stringWithFormat:@" err=%@",
-                                                          hapticErr.localizedDescription]
-                                    : @"");
-    } else {
-        axs_yincamera_log(@"[audio] 当前系统不支持 allowHapticsAndSystemSoundsDuringRecording");
+        [session setAllowHapticsAndSystemSoundsDuringRecording:YES error:NULL];
     }
     [session setActive:YES error:&error];
     if (error) {
-        axs_yincamera_log(@"[audio] setActive 失败: %@", error.localizedDescription);
         return NO;
     }
     // 激活成功后再幂等补设一次：个别 iOS 版本要求该属性在 active 之后生效，
     // 重复设 YES 无副作用，确保录像全程触觉通道保持打开。
     if ([session respondsToSelector:
             @selector(setAllowHapticsAndSystemSoundsDuringRecording:error:)]) {
-        NSError *hapticErr2 = nil;
-        BOOL hapticAllowed2 =
-            [session setAllowHapticsAndSystemSoundsDuringRecording:YES error:&hapticErr2];
-        axs_yincamera_log(@"[audio] 激活后复核允许录音中振动=%@%@",
-                          hapticAllowed2 ? @"YES" : @"NO",
-                          hapticErr2 ? [NSString stringWithFormat:@" err=%@",
-                                                          hapticErr2.localizedDescription]
-                                    : @"");
+        [session setAllowHapticsAndSystemSoundsDuringRecording:YES error:NULL];
     }
     return YES;
 }
@@ -401,18 +331,15 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     BOOL ultraWide = [self axs_yincamera_cfgBool:@"ultraWide" def:NO];
     AVCaptureDevice *videoDevice = [self axs_yincamera_videoDeviceForPosition:position ultraWide:ultraWide];
     if (!videoDevice) {
-        axs_yincamera_log(@"[setup] 未找到可用摄像头 position=%ld", (long)position);
         return NO;
     }
 
     NSError *error = nil;
     AVCaptureDeviceInput *videoInput = [AVCaptureDeviceInput deviceInputWithDevice:videoDevice error:&error];
     if (error || !videoInput) {
-        axs_yincamera_log(@"[setup] 视频输入创建失败: %@", error.localizedDescription);
         return NO;
     }
     if (![session canAddInput:videoInput]) {
-        axs_yincamera_log(@"[setup] 无法加入视频输入");
         return NO;
     }
     [session addInput:videoInput];
@@ -429,7 +356,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             [session addInput:audioInput];
             self.audioInput = audioInput;
         } else {
-            axs_yincamera_log(@"[setup] 音频输入不可用，降级为无声: %@", error.localizedDescription);
         }
     }
 
@@ -440,7 +366,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             [session addOutput:movieOutput];
             self.movieOutput = movieOutput;
         } else {
-            axs_yincamera_log(@"[setup] 无法加入录像输出");
             return NO;
         }
     }
@@ -513,7 +438,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     NSError *error = nil;
     [[NSFileManager defaultManager] createDirectoryAtPath:directory
                               withIntermediateDirectories:YES attributes:nil error:&error];
-    if (error) axs_yincamera_log(@"[path] 创建目录失败 %@: %@", directory, error.localizedDescription);
     axs_yincamera_chownToMobile(directory);  // 目录归属交给 mobile，便于 Filza 直接管理
 
     NSString *fileName = [NSString stringWithFormat:@"%@.%@", [self axs_yincamera_fileBaseNameForType:type], ext];
@@ -530,18 +454,12 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus s) {
                 if (s == PHAuthorizationStatusAuthorized || s == PHAuthorizationStatusLimited) {
                     [self axs_yincamera_performSaveVideo:url];
-                } else {
-                    axs_yincamera_log(@"[相册] 未授权，视频仅保存到文件");
                 }
             }];
         } else if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
             [self axs_yincamera_performSaveVideo:url];
-        } else {
-            axs_yincamera_log(@"[相册] 状态 %ld，视频仅保存到文件", (long)status);
         }
-    } @catch (NSException *e) {
-        axs_yincamera_log(@"[相册] 保存视频异常: %@", e.reason);
-    }
+    } @catch (__unused NSException *e) {}
 }
 
 - (void)axs_yincamera_performSaveVideo:(NSURL *)url {
@@ -550,62 +468,24 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
     unsigned long long size = [attrs fileSize];
     if (![fm fileExistsAtPath:url.path] || size == 0) {
-        axs_yincamera_log(@"[相册] ✘ 视频源文件不存在或为空，跳过相册保存: %@ (exists=%d size=%llu)",
-                          url.path, [fm fileExistsAtPath:url.path], size);
         return;
     }
-    // 校验文件头是合法的 QuickTime/MP4（ftyp box），防止把损坏分段写入相册。
-    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:url.path];
-    NSData *head = [fh readDataOfLength:12];
-    [fh closeFile];
-    NSString *headHex = nil;
-    if (head.length >= 12) {
-        const uint8_t *b = head.bytes;
-        // 偏移 4..8 应为 'ftyp'
-        if (b[4]=='f' && b[5]=='t' && b[6]=='y' && b[7]=='p') {
-            headHex = @"ftyp-ok";
-        } else {
-            headHex = [NSString stringWithFormat:@"head=%@",
-                       [[head subdataWithRange:NSMakeRange(0, MIN(12,head.length))] description]];
-        }
-    }
-    axs_yincamera_log(@"[相册] 开始保存视频到相册: %@ (%llu bytes, %@)",
-                      url.lastPathComponent, size, headHex ?: @"头读取失败");
-
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
         [PHAssetCreationRequest creationRequestForAssetFromVideoAtFileURL:url];
-    } completionHandler:^(BOOL success, NSError *error) {
-        if (success) {
-            axs_yincamera_log(@"[相册] ✔ 视频已保存到系统相册: %@（同时保留在 %@）",
-                              url.lastPathComponent, url.path);
-        } else {
-            axs_yincamera_log(@"[相册] ✘ 视频保存失败 domain=%@ code=%ld desc=%@ userInfo=%@；文件仍保留在 %@，可用 Filza 查看",
-                              error.domain, (long)error.code, error.localizedDescription,
-                              error.userInfo, url.path);
-        }
-    }];
+    } completionHandler:nil];
 }
 
 #pragma mark - 反馈 / 状态广播
 
-// v5.8.4：在振动前一刻强制打开“录音中允许触觉/系统声音”，并读回实际值。
+// v5.8.4：在振动前一刻强制打开“录音中允许触觉/系统声音”。
 // AVCaptureSession startRunning 可能重新配置音频会话、把该属性重置为默认 NO，
 // 因此不能只在 setupSession 时设一次；每次振动前都确保为 YES。
-- (BOOL)axs_yincamera_ensureHapticsAllowedAndReadBack {
+- (void)axs_yincamera_ensureHapticsAllowed {
     AVAudioSession *s = [AVAudioSession sharedInstance];
     if (![s respondsToSelector:@selector(setAllowHapticsAndSystemSoundsDuringRecording:error:)]) {
-        return NO;
+        return;
     }
-    NSError *err = nil;
-    BOOL setOk = [s setAllowHapticsAndSystemSoundsDuringRecording:YES error:&err];
-    BOOL readBack = s.allowHapticsAndSystemSoundsDuringRecording;
-    if (!setOk || !readBack || err) {
-        axs_yincamera_log(@"[haptic] 录音触觉开关未就绪 set=%@ 读回=%@%@",
-                          setOk ? @"YES" : @"NO",
-                          readBack ? @"YES" : @"NO",
-                          err ? [NSString stringWithFormat:@" err=%@", err.localizedDescription] : @"");
-    }
-    return readBack;
+    [s setAllowHapticsAndSystemSoundsDuringRecording:YES error:NULL];
 }
 
 // v5.8.4：CoreHaptics 独立引擎通道。它走系统 haptic server，不经过 AudioServices
@@ -619,14 +499,11 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                 [[CHHapticEngine alloc] initWithAudioSession:[AVAudioSession sharedInstance]
                                                        error:&initErr];
             if (!engine || initErr) {
-                axs_yincamera_log(@"[haptic] CoreHaptics 引擎创建失败: %@",
-                                  initErr.localizedDescription);
                 return NO;
             }
             // 不设置 playsAudioOnly（iOS16+，部署目标 15.0）；默认 NO 即播放触觉。
             __weak typeof(self) weakSelf = self;
             engine.resetHandler = ^{
-                axs_yincamera_log(@"[haptic] CoreHaptics 引擎被系统重置，将在下次振动时重建");
                 weakSelf.hapticEngineReady = NO;
                 weakSelf.hapticEngine = nil;
             };
@@ -636,8 +513,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
         if (!self.hapticEngineReady) {
             BOOL started = [self.hapticEngine startAndReturnError:&startErr];
             if (!started || startErr) {
-                axs_yincamera_log(@"[haptic] CoreHaptics 启动失败: %@",
-                                  startErr.localizedDescription);
                 return NO;
             }
             self.hapticEngineReady = YES;
@@ -659,26 +534,21 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                                                               parameters:@[]
                                                                    error:&patErr];
         if (!pattern || patErr) {
-            axs_yincamera_log(@"[haptic] CoreHaptics 模式创建失败: %@", patErr.localizedDescription);
             return NO;
         }
         NSError *playerErr = nil;
         id<CHHapticPatternPlayer> player =
             [self.hapticEngine createPlayerWithPattern:pattern error:&playerErr];
         if (!player || playerErr) {
-            axs_yincamera_log(@"[haptic] CoreHaptics 播放器创建失败: %@", playerErr.localizedDescription);
             return NO;
         }
         NSError *playErr = nil;
         BOOL played = [player startAtTime:0.0 error:&playErr];
         if (!played || playErr) {
-            axs_yincamera_log(@"[haptic] CoreHaptics 播放失败: %@", playErr.localizedDescription);
             return NO;
         }
-        axs_yincamera_log(@"[haptic] CoreHaptics 瞬态已播放 强度=%.2f 锐度=%.2f 时长=%.2fs", intensity, sharpness, duration);
         return YES;
     } @catch (NSException *e) {
-        axs_yincamera_log(@"[haptic] CoreHaptics 异常: %@", e.reason);
         return NO;
     }
 }
@@ -722,7 +592,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     if (duration > 0.60) duration = 0.60;
     // 强度拖到 0：该场景完全静默（替代已移除的全局振动开关，可按场景单独关闭）。
     if (intensityPercent <= 0) {
-        axs_yincamera_log(@"[haptic] 场景=%@ 强度为0，跳过振动", event);
         return;
     }
     double intensity = (double)intensityPercent / 100.0;
@@ -733,7 +602,7 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     // 统一在主线程触发全部触觉（SpringBoard 主线程持有完整 haptic engine 与音频服务连接）。
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
-            [self axs_yincamera_ensureHapticsAllowedAndReadBack];
+            [self axs_yincamera_ensureHapticsAllowed];
 
             // UIKit 触觉：按强度映射 Light/Medium/Heavy，按样式复用长期 generator 并预热。
             UIImpactFeedbackStyle style;
@@ -798,14 +667,8 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             }
 
             if (!okCore || !okPattern || (strongChannel && (!ok1519 || !okAlert))) {
-                axs_yincamera_log(@"[haptic] 场景=%@ 强度=%ld%% 时长=%.2fs CoreHaptics=%@ 显式=%@ 强通道=%@",
-                                  event, (long)intensityPercent, duration,
-                                  okCore ? @"成功" : @"失败",
-                                  okPattern ? @"成功" : @"失败",
-                                  strongChannel ? @"已叠加" : @"未叠加");
             }
         } @catch (NSException *e) {
-            axs_yincamera_log(@"[haptic] 主线程触觉异常: %@", e.reason);
         }
     });
 }
@@ -829,18 +692,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 }
 
 #pragma mark - 录像
-
-- (void)axs_yincamera_startVideo {
-    dispatch_async(self.sessionQueue, ^{
-        [self axs_yincamera_innerStartVideo];
-    });
-}
-
-- (void)axs_yincamera_stopVideo {
-    dispatch_async(self.sessionQueue, ^{
-        [self axs_yincamera_innerStopVideo];
-    });
-}
 
 - (void)axs_yincamera_toggleVideo {
     // 统一串行到 sessionQueue 后再判断录制状态，避免手势线程与采集线程跨线程读写
@@ -871,8 +722,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             // 非录像中：不切换、不写偏好、不振动（v5.8.3 按用户要求静默忽略）。
             // 避免双击改动设置面板里的默认摄像头，也避免“没在录像却振一下”的多余反馈。
             if (!recording || !session || !oldInput || !self.movieOutput) {
-                axs_yincamera_log(@"[camera] 双击切换仅在录像进行中生效（录像中=%d），非录像静默忽略、不振动、不改设置",
-                                  (int)recording);
                 return;
             }
 
@@ -881,14 +730,10 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             AVCaptureDevicePosition pos = (next == 1) ? AVCaptureDevicePositionFront
                                                       : AVCaptureDevicePositionBack;
             BOOL ultraWide = [self axs_yincamera_cfgBool:@"ultraWide" def:NO];
-            axs_yincamera_log(@"[camera] 录像中热切换 → %@（会话 %ld→%ld，仅当前录像，不写偏好）",
-                              pos == AVCaptureDevicePositionFront ? @"前置" : @"后置",
-                              (long)cur, (long)next);
 
             AVCaptureDevice *newDevice =
                 [self axs_yincamera_videoDeviceForPosition:pos ultraWide:ultraWide];
             if (!newDevice) {
-                axs_yincamera_log(@"[camera] 未找到目标摄像头，切换取消");
                 [self axs_yincamera_fireHapticForEvent:@"video"];
                 return;
             }
@@ -897,7 +742,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             AVCaptureDeviceInput *newInput =
                 [AVCaptureDeviceInput deviceInputWithDevice:newDevice error:&inputErr];
             if (!newInput || inputErr) {
-                axs_yincamera_log(@"[camera] 新视频输入创建失败: %@", inputErr.localizedDescription);
                 [self axs_yincamera_fireHapticForEvent:@"video"];
                 return;
             }
@@ -914,8 +758,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                 [session commitConfiguration];
                 [self axs_yincamera_applyFrameRateToDevice:newDevice];
                 [self axs_yincamera_applyTorchToDevice:newDevice];
-                axs_yincamera_log(@"[camera] ✔ 热切换配置完成，当前=%@，旧分段收尾后立即续录",
-                                  pos == AVCaptureDevicePositionFront ? @"前置" : @"后置");
                 // 切换成功：按实际切到的前/后摄像头触发对应振动模式（盲操作区分方向）。
                 [self axs_yincamera_fireHapticForEvent:(next == 1 ? @"front" : @"back")];
             } else {
@@ -923,12 +765,10 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                 [session addInput:oldInput];
                 [session commitConfiguration];
                 self.pendingCameraSwitch = NO;
-                axs_yincamera_log(@"[camera] 无法加入新输入，已回滚到原摄像头");
                 [self axs_yincamera_fireHapticForEvent:@"video"];
             }
         } @catch (NSException *e) {
             self.pendingCameraSwitch = NO;
-            axs_yincamera_log(@"[camera] 切换异常: %@", e.reason);
             [self axs_yincamera_fireHapticForEvent:@"video"];
         }
     });
@@ -938,12 +778,9 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 // 让录像在切换前后保持连续（最终多段无损合并为一个文件）。
 - (void)axs_yincamera_continueRecordingAfterCameraSwitch {
     if (!self.axs_yincamera_isVideoRecording || !self.session || !self.movieOutput) {
-        axs_yincamera_log(@"[camera] 切换续录条件不满足（录像中=%d），放弃续录",
-                          (int)self.axs_yincamera_isVideoRecording);
         return;
     }
     if (self.movieOutput.isRecording) {
-        axs_yincamera_log(@"[camera] 切换后输出已在录制，无需重复续录");
         return;
     }
     if (!self.session.isRunning) {
@@ -953,14 +790,9 @@ static void axs_yincamera_chownToMobile(NSString *path) {
         NSURL *url = [self axs_yincamera_outputURLForType:@"video" ext:@"mov"];
         self.currentSegmentURL = url;
         [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
-        axs_yincamera_log(@"[camera] 切换后立即续录新分段（已完成 %lu 段，当前=%@）: %@",
-                          (unsigned long)self.videoSegments.count,
-                          self.sessionCameraPosition == 1 ? @"前置" : @"后置",
-                          url.path);
         [self axs_yincamera_broadcastState];
     } else {
         // 新 input 到 movieOutput 的连接可能尚未就绪，0.15s 后在串行队列重试一次。
-        axs_yincamera_log(@"[camera] 切换后连接尚未就绪，0.15s 后重试续录");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                        self.sessionQueue, ^{
             if (!self.axs_yincamera_isVideoRecording || !self.movieOutput) return;
@@ -970,12 +802,8 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                 NSURL *url = [self axs_yincamera_outputURLForType:@"video" ext:@"mov"];
                 self.currentSegmentURL = url;
                 [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
-                axs_yincamera_log(@"[camera] 切换后重试续录成功（已完成 %lu 段，当前=%@）",
-                                  (unsigned long)self.videoSegments.count,
-                                  self.sessionCameraPosition == 1 ? @"前置" : @"后置");
                 [self axs_yincamera_broadcastState];
             } else {
-                axs_yincamera_log(@"[camera] 切换后重试仍无连接，分段将在停止时合并收尾");
             }
         });
     }
@@ -983,7 +811,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 
 - (void)axs_yincamera_innerStartVideo {
     if (self.axs_yincamera_isVideoRecording) {
-        axs_yincamera_log(@"[video] 已在录制，忽略重复启动");
         return;
     }
     // 双进程竞争让路：对端（mediaserverd 或 SpringBoard）已在录像时本进程不重复录。
@@ -1005,19 +832,15 @@ static void axs_yincamera_chownToMobile(NSString *path) {
             }
         }
         if (ownerAlive) {
-            axs_yincamera_log(@"[video] 对端进程(pid=%d)正在录像，本进程让路", (int)ownerPid);
             return;
         }
         // owner 已退出：清理孤儿录像状态，本进程接管，避免死锁。
-        axs_yincamera_log(@"[video] 检测到孤儿录像状态(owner pid=%d 已退出)，清理并由本进程(pid=%d)接管",
-                          (int)ownerPid, (int)myPid);
         NSMutableDictionary *cleanState = [existingState mutableCopy] ?: [NSMutableDictionary dictionary];
         cleanState[AxsYinCameraStateVideo] = @NO;
         cleanState[AxsYinCameraStateVideoOwner] = @(0);
         [cleanState writeToFile:AxsYinCameraStatePath atomically:YES];
     }
     if (![self axs_yincamera_cfgBool:@"recordVideo" def:YES]) {
-        axs_yincamera_log(@"[video] 录像功能已在设置中关闭");
         [self axs_yincamera_broadcastState];
         return;
     }
@@ -1027,13 +850,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     }
 
     // 配置回显：确认面板改动确实生效（排查"设置没效果"）。
-    axs_yincamera_log(@"[video] 配置: pos=%ld quality=%ld fps=%ld recordAudio=%d ultraWide=%d torch=%d",
-        (long)[self axs_yincamera_cfgInt:@"cameraPosition" def:0],
-        (long)[self axs_yincamera_cfgInt:@"videoQuality" def:0],
-        (long)[self axs_yincamera_cfgInt:@"videoFPS" def:0],
-        (int)[self axs_yincamera_cfgBool:@"recordAudio" def:YES],
-        (int)[self axs_yincamera_cfgBool:@"ultraWide" def:NO],
-        (int)[self axs_yincamera_cfgBool:@"torchEnabled" def:NO]);
 
     BOOL recordAudio = [self axs_yincamera_cfgBool:@"recordAudio" def:YES];
     if (recordAudio && ![self axs_yincamera_ensureAudioPermission]) recordAudio = NO;
@@ -1046,14 +862,12 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     // 启动降级矩阵：常规 → 去麦克风 → 中画质，逐级排查系统拒绝原因。
     BOOL started = [self axs_yincamera_tryStartRunning:@"video"];
     if (!started) {
-        axs_yincamera_log(@"[video] 常规启动失败，降级尝试 1：去掉音频输入");
         [self axs_yincamera_teardownSession];
         if ([self axs_yincamera_setupSessionWithMovieOutput:YES recordAudio:NO]) {
             started = [self axs_yincamera_tryStartRunning:@"video-无音频"];
         }
     }
     if (!started) {
-        axs_yincamera_log(@"[video] 降级尝试 2：中画质 + 无音频");
         [self axs_yincamera_teardownSession];
         self.forcedPreset = AVCaptureSessionPresetMedium;
         if ([self axs_yincamera_setupSessionWithMovieOutput:YES recordAudio:NO]) {
@@ -1062,7 +876,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
         self.forcedPreset = nil;
     }
     if (!started) {
-        axs_yincamera_log(@"[video] 所有启动方式均被拒绝，会话无法运行（见上方 [session] 运行时错误码）");
         [self axs_yincamera_teardownSession];
         [self axs_yincamera_broadcastState];
         return;
@@ -1077,7 +890,6 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     self.videoFinalizing = NO;
     [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
     self.axs_yincamera_isVideoRecording = YES;
-    axs_yincamera_log(@"[video] 开始录制: %@", url.path);
     [self axs_yincamera_fireHapticForEvent:@"video"];
     [self axs_yincamera_broadcastState];
 }
@@ -1086,11 +898,8 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     if (!self.axs_yincamera_isVideoRecording) {
         // 可能是中断已自动收尾、delegate 尚未 finalize：若已有完成分段，补一次收尾。
         if (self.videoSegments.count > 0 && !self.videoFinalizing) {
-            axs_yincamera_log(@"[video] 停止时状态已为非录制，补收尾 %lu 个分段",
-                (unsigned long)self.videoSegments.count);
             [self axs_yincamera_finalizeVideoSegments];
         } else {
-            axs_yincamera_log(@"[video] 当前未在录制，忽略停止");
         }
         return;
     }
@@ -1101,12 +910,10 @@ static void axs_yincamera_chownToMobile(NSString *path) {
 
     if (self.movieOutput.isRecording) {
         // 正常路径：stopRecording 后 delegate didFinishRecording 会回调并 finalize。
-        axs_yincamera_log(@"[video] 停止录制，等待文件收尾");
         [self.movieOutput stopRecording];
     } else {
         // 录像曾被系统打断、输出已自动收尾（delegate 可能已回调或即将回调）。
         // 稍等一个 runloop 让 delegate 把最后一段加入，再统一收尾，避免漏段/重复。
-        axs_yincamera_log(@"[video] 停止请求到达时无活动录制，准备收尾已完成分段");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                        self.sessionQueue, ^{
             if (!self.videoFinalizing) [self axs_yincamera_finalizeVideoSegments];
@@ -1119,15 +926,12 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), self.sessionQueue, ^{
         // 正在异步合并/保存时绝不能拆会话，否则会打断导出与相册写入。
         if (self.videoFinalizing) {
-            axs_yincamera_log(@"[video] 兜底定时器：收尾进行中，跳过拆除");
             return;
         }
         if (self.axs_yincamera_isVideoRecording == NO && self.videoSegments.count > 0) {
-            axs_yincamera_log(@"[video] 兜底定时器触发，强制收尾");
             [self axs_yincamera_finalizeVideoSegments];
         } else if (self.session && self.videoSegments.count == 0) {
             // 无任何分段（录制即失败/被系统完全打断），安全拆除，避免相机长期占用。
-            axs_yincamera_log(@"[video] 兜底定时器：无分段，安全拆除会话");
             [self axs_yincamera_teardownSession];
         }
     });
@@ -1147,15 +951,12 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
                 error:(NSError *)error {
     if (error) {
         // 中断自动收尾时系统常带 “已停止录制” 错误，属正常；真正的写入失败会在下面按文件大小甄别。
-        axs_yincamera_log(@"[video] 录制结束回调 error=%@（若为“已停止录制”通常是中断/主动停止的正常收尾）",
-                          error.localizedDescription);
     }
     axs_yincamera_chownToMobile(outputFileURL.path);
 
     // 校验文件确实存在且非空：AVCaptureMovieFileOutput 在被打断时可能产出 0 字节文件。
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outputFileURL.path error:nil];
     unsigned long long fileSize = [attrs fileSize];
-    axs_yincamera_log(@"[video] 文件已完成: %@ (%llu bytes)", outputFileURL.path, fileSize);
 
     // 分段追加与“续录/等待/收尾”决策统一放到串行 sessionQueue，避免与
     // start/stop/switch 跨线程竞态（delegate 默认在主队列回调）。
@@ -1169,7 +970,6 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
         if (!already && fileSize > 0) {
             [self.videoSegments addObject:outputFileURL];
         } else if (fileSize == 0) {
-            axs_yincamera_log(@"[video] ⚠ 跳过 0 字节分段: %@", outputFileURL.path);
         }
 
         if (self.pendingCameraSwitch && self.axs_yincamera_isVideoRecording) {
@@ -1181,8 +981,6 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
 
         if (self.axs_yincamera_isVideoRecording) {
             // 录像期望仍在 → 系统打断导致的自动收尾：保留分段，等中断结束续录，不拆会话。
-            axs_yincamera_log(@"[video] 中断自动收尾，已保留 %lu 个有效分段，等待续录",
-                (unsigned long)self.videoSegments.count);
             return;
         }
 
@@ -1201,7 +999,6 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
 //     PHPhotosError 3303（资源已不存在）。原始分段保留在目录，便于 Filza 查找。
 - (void)axs_yincamera_finalizeVideoSegments {
     if (self.videoFinalizing) {
-        axs_yincamera_log(@"[video] 收尾已在进行，忽略重复调用");
         return;
     }
     self.videoFinalizing = YES;
@@ -1212,15 +1009,12 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
         NSDictionary *a = [fm attributesOfItemAtPath:u.path error:nil];
         if (a && [a fileSize] > 0) {
             [valid addObject:u];
-        } else {
-            axs_yincamera_log(@"[video] 丢弃无效/空分段: %@", u.path);
         }
     }
     self.videoSegments = nil;
     self.currentSegmentURL = nil;
 
     if (valid.count == 0) {
-        axs_yincamera_log(@"[video] ✘ 没有任何有效录像分段可保存（可能录制被系统完全打断）");
         self.videoFinalizing = NO;
         [self axs_yincamera_teardownSession];
         return;
@@ -1230,9 +1024,6 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
     if (valid.count == 1) {
         NSURL *finalURL = valid.firstObject;
         axs_yincamera_chownToMobile(finalURL.path);
-        NSDictionary *a = [fm attributesOfItemAtPath:finalURL.path error:nil];
-        axs_yincamera_log(@"[video] ✔ 单段录像完成: %@ (%llu bytes)，开始保存到相册/文件",
-            finalURL.path, (unsigned long long)[a fileSize]);
         self.currentVideoURL = finalURL;
         [self axs_yincamera_saveVideoToLibrary:finalURL];
         self.videoFinalizing = NO;
@@ -1241,7 +1032,6 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
     }
 
     // 多段：仅中断续录才会走到。直通合并（不重编码、无损拼接）。
-    axs_yincamera_log(@"[video] 开始合并 %lu 个有效分段（直通、不重编码）", (unsigned long)valid.count);
     AVMutableComposition *composition = [AVMutableComposition composition];
     for (NSString *mediaType in @[AVMediaTypeVideo, AVMediaTypeAudio]) {
         AVMutableCompositionTrack *track =
@@ -1259,8 +1049,6 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
                                       atTime:cursor
                                        error:&insertError];
             if (!ok) {
-                axs_yincamera_log(@"[video] 分段 %@ 的%@轨插入失败: %@",
-                    seg.lastPathComponent, mediaType, insertError.localizedDescription);
             }
             cursor = CMTimeAdd(cursor, asset.duration);
         }
@@ -1277,7 +1065,6 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
         [AVAssetExportSession exportSessionWithAsset:composition
                                           presetName:AVAssetExportPresetPassthrough];
     if (!exporter) {
-        axs_yincamera_log(@"[video] ✘ 创建导出会话失败，降级保存首个有效分段（不删除任何源文件）");
         [self axs_yincamera_saveVideoToLibrary:valid.firstObject];
         self.videoFinalizing = NO;
         [self axs_yincamera_teardownSession];
@@ -1299,19 +1086,12 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
                 BOOL moved = [fm2 moveItemAtURL:tmpURL toURL:finalURL error:&moveError];
                 if (moved) {
                     axs_yincamera_chownToMobile(finalURL.path);
-                    NSDictionary *a = [fm2 attributesOfItemAtPath:finalURL.path error:nil];
-                    axs_yincamera_log(@"[video] ✔ 多段合并完成: %@ (%llu bytes)",
-                        finalURL.path, (unsigned long long)[a fileSize]);
                     self.currentVideoURL = finalURL;
                     [self axs_yincamera_saveVideoToLibrary:finalURL];
                 } else {
-                    axs_yincamera_log(@"[video] ✘ 合并成功但移动到最终目录失败: %@，改用临时文件入库",
-                        moveError.localizedDescription);
                     [self axs_yincamera_saveVideoToLibrary:tmpURL];
                 }
             } else {
-                axs_yincamera_log(@"[video] ✘ 分段合并失败 status=%ld error=%@，降级保存首个有效分段（保留全部源文件）",
-                    (long)exporter.status, exporter.error.localizedDescription);
                 [self axs_yincamera_saveVideoToLibrary:valid.firstObject];
             }
             // 仅清理临时合并文件；原始分段一律保留，避免异步相册保存竞态与用户数据丢失。

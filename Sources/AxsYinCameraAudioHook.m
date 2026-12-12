@@ -1,5 +1,4 @@
 #import "AxsYinCameraAudioHook.h"
-#import "AxsYinCameraTrace.h"
 #import <dlfcn.h>
 
 // 直接解析 AudioToolbox 真实实现，避免本镜像内任何重绑定影响振动调用。
@@ -25,9 +24,6 @@ static void axs_yincamera_ensureAudioOrig(void) {
                 (AxS_PlaySystemSoundWithVibrationFn)dlsym(RTLD_DEFAULT,
                                                            "AudioServicesPlaySystemSoundWithVibration");
         }
-        axs_yincamera_log(@"[haptic] AudioServices 原函数解析: SystemSound=%p AlertSound=%p WithVibration=%p",
-                          (void *)g_axs_origPlaySystemSound, (void *)g_axs_origPlayAlertSound,
-                          (void *)g_axs_origPlaySystemSoundWithVibration);
     });
 }
 
@@ -73,7 +69,6 @@ BOOL axs_yincamera_playHapticPatternDirect(NSArray<NSNumber *> *onOffMs, double 
     if (!onOffMs || onOffMs.count == 0) return NO;
     axs_yincamera_ensureAudioOrig();
     if (!g_axs_origPlaySystemSoundWithVibration) {
-        axs_yincamera_log(@"[haptic] 显式振动通道不可用（符号未解析到）");
         return NO;
     }
     @try {
@@ -94,7 +89,6 @@ BOOL axs_yincamera_playHapticPatternDirect(NSArray<NSNumber *> *onOffMs, double 
             kSystemSoundID_Vibrate, NULL, (__bridge CFDictionaryRef)vibe);
         return (st == noErr);
     } @catch (NSException *e) {
-        axs_yincamera_log(@"[haptic] 显式振动模式异常: %@", e.reason);
         return NO;
     }
 }

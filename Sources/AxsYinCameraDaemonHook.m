@@ -1,5 +1,4 @@
 #import "AxsYinCameraDaemonHook.h"
-#import "AxsYinCameraTrace.h"
 #import "AxsYinCameraPreferences.h"
 #import "AxsYinCameraCommon.h"
 #import <objc/runtime.h>
@@ -38,31 +37,17 @@ static NSMutableSet<NSValue *> *axs_yincamera_hookedMethods(void) {
     return set;
 }
 
-// 命中计数（诊断用；long 对齐自增在 arm64 上原子，轻微竞争只影响统计精度）。
-static long g_axs_swallowCount = 0;   // 吞掉后台状态上报
-static long g_axs_passCount = 0;      // 识别为其它客户端，放行
-static long g_axs_disabledCount = 0;  // 总开关关闭，放行
-static long g_axs_bgYesCount = 0;     // hasBackgroundCameraAccess 强 YES
-static long g_axs_lockedNoCount = 0;  // deviceLocked 强 NO
-static long g_axs_setLockedCount = 0;// 吞掉 setDeviceLocked:
-static long g_axs_identitySpoofCount = 0; // isEqualToString: 身份伪装命中
-static BOOL g_axs_firstStateLogged = NO;
-
 #pragma mark - 框架加载（Celestial 私有类惰性注册）
 
 static void axs_yincamera_loadFramework(NSString *path) {
     NSBundle *bundle = [NSBundle bundleWithPath:path];
     if (!bundle) {
-        axs_yincamera_log(@"[MS-hook] 框架路径不存在: %@", path);
         return;
     }
     NSError *error = nil;
     if ([bundle loadAndReturnError:&error]) {
-        axs_yincamera_log(@"[MS-hook] 已加载框架 %@", bundle.bundlePath.lastPathComponent);
     } else if (error) {
         // 已加载通常返回成功；这里只记录真实错误。
-        axs_yincamera_log(@"[MS-hook] 框架 %@ 加载返回: %@",
-                          bundle.bundlePath.lastPathComponent, error.localizedDescription);
     }
 }
 
@@ -136,7 +121,6 @@ static BOOL axs_yincamera_shouldSwallowStateUpdate(id self, SEL _cmd, id conditi
     NSDictionary *prefs = axs_yincamera_readPreferences();
     BOOL enabled = [prefs[@"enabled"] boolValue];
     if (!enabled) {
-        g_axs_disabledCount++;
         return NO;  // 总开关关闭：完全放行，恢复系统原生策略
     }
 
@@ -168,23 +152,8 @@ static BOOL axs_yincamera_shouldSwallowStateUpdate(id self, SEL _cmd, id conditi
     if (swallow && !isSpringBoard && clientID.length == 0 &&
         !axs_yincamera_ourRecordingActive()) {
         swallow = NO;
-        axs_yincamera_log(@"[MS-hook] 未知客户端且本插件未录像，放行后台状态更新（避免误吞相机App释放）class=%@ condition=%@ newValue=%@",
-                          NSStringFromClass(object_getClass(self)),
-                          condition ?: @"nil", newValue ?: @"nil");
     }
 
-    if (!g_axs_firstStateLogged) {
-        g_axs_firstStateLogged = YES;
-        axs_yincamera_log(@"[MS-hook] 首次状态更新 class=%@ sel=%@ condition=%@ newValue=%@ clientID=%@ → %@",
-                          NSStringFromClass(object_getClass(self)),
-                          NSStringFromSelector(_cmd),
-                          condition ?: @"nil", newValue ?: @"nil",
-                          clientID ?: @"（未识别）",
-                          swallow ? @"吞掉（阻止撤销）" : @"放行（非 SpringBoard）");
-    }
-
-    if (swallow) g_axs_swallowCount++;
-    else g_axs_passCount++;
     return swallow;
 }
 
@@ -241,7 +210,6 @@ static BOOL axs_yincamera_isEqualToStringBridge(id self, SEL _cmd, NSString *oth
                 NSString *clientID = axs_yincamera_detectClientID(self);
                 if (clientID.length == 0 ||
                     [[clientID lowercaseString] containsString:@"springboard"]) {
-                    g_axs_identitySpoofCount++;
                     return YES;
                 }
             }
@@ -259,7 +227,6 @@ static BOOL axs_yincamera_bgAccessBridge(id self, SEL _cmd) {
     @try {
         NSDictionary *prefs = axs_yincamera_readPreferences();
         if ([prefs[@"enabled"] boolValue]) {
-            g_axs_bgYesCount++;
             return YES;
         }
     } @catch (__unused NSException *e) {}
@@ -275,7 +242,6 @@ static BOOL axs_yincamera_deviceLockedBridge(id self, SEL _cmd) {
     @try {
         NSDictionary *prefs = axs_yincamera_readPreferences();
         if ([prefs[@"enabled"] boolValue]) {
-            g_axs_lockedNoCount++;
             return NO;
         }
     } @catch (__unused NSException *e) {}
@@ -291,7 +257,6 @@ static void axs_yincamera_setDeviceLockedBridge(id self, SEL _cmd, BOOL locked) 
     @try {
         NSDictionary *prefs = axs_yincamera_readPreferences();
         if ([prefs[@"enabled"] boolValue]) {
-            g_axs_setLockedCount++;
             return;  // 吞掉锁定写入
         }
     } @catch (__unused NSException *e) {}
@@ -340,9 +305,6 @@ static void axs_yincamera_installOne(Method method, Class cls, SEL sel, BOOL isC
     }
     method_setImplementation(method, bridge);
 
-    axs_yincamera_log(@"[MS-hook] ✔ %@ %@ %@ 已挂接（orig=%p）",
-                      isClassMethod ? @"+" : @"-",
-                      NSStringFromClass(cls), NSStringFromSelector(sel), orig);
 }
 
 // 扫描单个类的实例方法 + 类方法，命中目标 selector 即挂接。
@@ -421,11 +383,8 @@ static void axs_yincamera_hookClass(Class cls) {
         unsigned int count = 0;
         Class *classes = objc_copyClassList(&count);
         if (!classes) {
-            axs_yincamera_log(@"[MS-hook] objc_copyClassList 返回空");
             return;
         }
-
-        NSUInteger foundCount = 0;
 
         for (unsigned int i = 0; i < count; i++) {
             Class cls = classes[i];
@@ -435,20 +394,9 @@ static void axs_yincamera_hookClass(Class cls) {
             // 只看 FigCapture 家族（服务端相机状态监控都在这个前缀下）。
             if (![name containsString:@"FigCapture"]) continue;
 
-            foundCount++;
             axs_yincamera_hookClass(cls);
         }
         free(classes);
-
-        axs_yincamera_log(@"[MS-hook] 扫描完成：FigCapture 类 %lu 个，已 hook 方法 %lu 个；命中 吞状态=%ld 放行=%ld 关=%ld 后台YES=%ld 锁NO=%ld 吞锁=%ld 身份伪装=%ld",
-                          (unsigned long)foundCount,
-                          (unsigned long)axs_yincamera_hookedMethods().count,
-                          g_axs_swallowCount, g_axs_passCount, g_axs_disabledCount,
-                          g_axs_bgYesCount, g_axs_lockedNoCount, g_axs_setLockedCount,
-                          g_axs_identitySpoofCount);
-        if (foundCount == 0) {
-            axs_yincamera_log(@"[MS-hook] ⚠ 本进程暂未发现任何 FigCapture 类（Celestial 可能尚未加载，将重试）");
-        }
     }
 }
 
@@ -456,8 +404,6 @@ static void axs_yincamera_hookClass(Class cls) {
     if (self.installed) return;
     self.installed = YES;
 
-    axs_yincamera_log(@"[MS-hook] 守护进程保活 hook 安装中：进程=%@ pid=%d uid=%d euid=%d",
-                      axs_yincamera_processName(), (int)getpid(), (int)getuid(), (int)geteuid());
 
     [self axs_yincamera_rescan];
 
@@ -469,7 +415,6 @@ static void axs_yincamera_hookClass(Class cls) {
             @try {
                 [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_rescan];
             } @catch (NSException *e) {
-                axs_yincamera_log(@"[MS-hook] 重试扫描异常: %@", e.reason);
             }
         });
     }

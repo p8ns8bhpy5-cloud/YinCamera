@@ -1,7 +1,6 @@
 #import "AxsYinCameraGestureHandler.h"
 #import "AxsYinCameraConfig.h"
 #import "AxsYinCameraRecorder.h"
-#import "AxsYinCameraTrace.h"
 #import "AxsYinCameraCommon.h"
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
@@ -80,11 +79,11 @@ static NSTimeInterval axs_yincamera_uptime(void) {
     return self;
 }
 
-// 双击开关：沿用偏好键 useVolumeButtons（面板标签“启用音量键双击”）。
-// 它只控制双击，绝不能作为长按的总闸门——否则关掉双击后长按也会失效。
+// v5.10.10 起面板移除“启用音量键双击”开关，双击功能固定开启；
+// 不再读取历史偏好 useVolumeButtons，避免旧版本存下的 NO 把功能意外关掉。
+// 若要停用双击，可在面板把“双击切换摄像头”绑定键选为“关闭（不绑定）”。
 - (BOOL)axs_yincamera_doubleTapEnabled {
-    return [[AxsYinCameraConfig axs_yincamera_shared]
-        axs_yincamera_boolForKey:@"useVolumeButtons" defaultValue:YES];
+    return YES;
 }
 
 // 双击功能固定为“切换摄像头”，读取绑定键：up / down / none（默认上键）。
@@ -111,9 +110,11 @@ static NSTimeInterval axs_yincamera_uptime(void) {
     return @"down";
 }
 
+// v5.10.10 起面板移除“启用音量键长按”开关，长按录像固定开启；
+// 不再读取历史偏好 longPressEnabled，避免旧版本存下的 NO 把功能意外关掉。
+// 若要停用长按，可在面板把“长按录像开关”绑定键选为“关闭（不绑定）”。
 - (BOOL)axs_yincamera_longPressEnabled {
-    return [[AxsYinCameraConfig axs_yincamera_shared]
-        axs_yincamera_boolForKey:@"longPressEnabled" defaultValue:YES];
+    return YES;
 }
 
 // 长按触发秒数（用户自定义，clamp 到合法区间）。
@@ -140,12 +141,10 @@ static NSTimeInterval axs_yincamera_uptime(void) {
 - (void)axs_yincamera_fireSwitchCamera {
     AxsYinCameraConfig *config = [AxsYinCameraConfig axs_yincamera_shared];
     if (![config axs_yincamera_isEnabled]) {
-        axs_yincamera_log(@"[gesture] 总开关关闭，忽略双击切换摄像头");
         return;
     }
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFStringRef)AxsYinCameraNotifyEnsureHook, NULL, NULL, YES);
-    axs_yincamera_log(@"[gesture] 音量键双击 → 切换摄像头");
     [[AxsYinCameraRecorder axs_yincamera_sharedRecorder] axs_yincamera_switchCamera];
 }
 
@@ -153,12 +152,10 @@ static NSTimeInterval axs_yincamera_uptime(void) {
 - (void)axs_yincamera_fireVideoToggle {
     AxsYinCameraConfig *config = [AxsYinCameraConfig axs_yincamera_shared];
     if (![config axs_yincamera_isEnabled]) {
-        axs_yincamera_log(@"[gesture] 总开关关闭，忽略长按录像开关");
         return;
     }
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFStringRef)AxsYinCameraNotifyEnsureHook, NULL, NULL, YES);
-    axs_yincamera_log(@"[gesture] 音量键长按 → 录像开关");
     [[AxsYinCameraRecorder axs_yincamera_sharedRecorder] axs_yincamera_toggleVideo];
 }
 
@@ -226,13 +223,8 @@ static NSTimeInterval axs_yincamera_uptime(void) {
         if ([value isKindOfClass:[NSNumber class]]) return [value boolValue];
     } @catch (__unused NSException *e) {}
 
-    // 仍无法确定（例如真机只走了旧 API 兜底对象）：仅记录一次，随后乐观放行，
+    // 仍无法确定（例如真机只走了旧 API 兜底对象）：乐观放行，
     // 保持旧版长按可用，避免因读取失败导致核心录像功能失效。
-    static BOOL s_didLogIsDownFallback = NO;
-    if (!s_didLogIsDownFallback) {
-        s_didLogIsDownFallback = YES;
-        axs_yincamera_log(@"[gesture] 警告：未能读取系统按住状态(_volumeXxxIsDown)，短按识别降级为旧逻辑");
-    }
     return YES;
 }
 
@@ -299,8 +291,6 @@ static NSTimeInterval axs_yincamera_uptime(void) {
                 // 松开（短按），取消本次长按，避免“短按一下绑定键后残留定时器误触发”，
                 // 也避免按另一个键时被这个残留定时器误触发。
                 if (![self axs_yincamera_isKeyStillDown:weakUp]) {
-                    axs_yincamera_log(@"[gesture] 长按到点但%@已松开，判定短按，取消触发（阈值 %.2fs）",
-                                      weakUp ? @"上键" : @"下键", threshold);
                     weakSt.lastPress = 0;
                     [weakSt cancelLong];
                     return;
@@ -308,8 +298,6 @@ static NSTimeInterval axs_yincamera_uptime(void) {
                 // 长按触发：清除双击候选，避免后续第二次按下被误判为双击。
                 weakSt.lastPress = 0;
                 weakSt.lastLongFire = axs_yincamera_uptime();
-                axs_yincamera_log(@"[gesture] 长按触发（%@，阈值 %.2fs，录像开关）",
-                                  weakUp ? @"上键" : @"下键", threshold);
                 // 长按固定为“录像开关”（单次型）：触发即完成，立即复位，不依赖松开事件，
                 // 保证下一次 down 能再次触发（修复“只能开不能关”）。
                 [self axs_yincamera_fireVideoToggle];

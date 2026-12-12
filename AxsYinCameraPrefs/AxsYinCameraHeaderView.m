@@ -81,7 +81,7 @@
 - (NSString *)axs_yincamera_versionText {
     NSString *v = [[NSBundle bundleForClass:[self class]]
         objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    if (v.length == 0) v = @"5.10.9";
+    if (v.length == 0) v = @"5.10.10";
     return [NSString stringWithFormat:@"v%@", v];
 }
 

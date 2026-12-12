@@ -1,5 +1,5 @@
 #!/bin/sh
-# AxsYinCamera（摄隐）安装后脚本（v5.10.9）：
+# AxsYinCamera（摄隐）安装后脚本（v5.10.10）：
 #  - SpringBoard 进程负责音量键手势与 AVCaptureSession 采集；
 #  - mediaserverd / cameracaptured / replayd 守护进程负责服务端 FigCapture 保活 hook。
 #
@@ -11,8 +11,8 @@
 #
 # 任何一步失败都不阻塞安装（2>/dev/null）。
 #
-# 重要：若安装后日志里仍没有 [MS]/[CAP] 开头的行，说明守护进程未被注入。
-# 请用最稳妥流程：安装 deb → 重启手机 → 重新越狱（NathanLR v2，开启 daemon 注入）。
+# 若安装后插件不生效（守护进程未被注入），请用最稳妥流程：
+# 安装 deb → 重启手机 → 重新越狱（NathanLR v2，开启 daemon 注入）。
 
 KILLALL=""
 for c in /var/jb/usr/bin/killall /var/jb/bin/killall /usr/bin/killall /bin/killall; do
