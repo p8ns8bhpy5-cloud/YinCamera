@@ -2,6 +2,7 @@
 #import "AxsYinCameraPreferences.h"
 #import "AxsYinCameraCommon.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <dlfcn.h>
 
 // =============================================================================
@@ -12,12 +13,19 @@
 //  目标（对标同机已验证的 SneakySupport.dylib / K2gecamen）：
 //   1) -[FigCaptureClientSessionMonitor _updateClientStateCondition:newValue:]
 //      （及 SessionMonitorClient / ApplicationStateMonitorClient 等同族类）：
-//      总开关开且客户端为 SpringBoard（或无法识别）时吞掉后台状态上报，
-//      让 mediaserverd 不据此撤销相机（reason=1）。
-//   2) hasBackgroundCameraAccess：总开关开时强 YES。
-//   3) deviceLocked / setDeviceLocked:（仅 FigCapture 家族类）：总开关开时
+//      仅当客户端是 SpringBoard 采集端（或身份未知但插件正在录像）时吞掉后台状态
+//      上报，让 mediaserverd 不据此撤销相机（reason=1）。
+//   2) hasBackgroundCameraAccess：仅对上述插件采集端强 YES。
+//   3) deviceLocked / setDeviceLocked:（仅 FigCapture 家族类）：仅在插件录像窗口内
 //      让服务端认为设备未锁定，覆盖锁屏场景（SneakyCam 同机实证目标）。
-//  所有决策异常一律 fail-open 调原 IMP，绝不能拖垮 mediaserverd。
+//
+//  v5.10.12 关键修复（系统相机切后台绿点残留）：
+//   旧实现对“无法识别身份”的客户端默认吞状态、且 hasBackgroundCameraAccess 只要
+//   总开关开就对所有客户端强 YES，误伤 com.apple.camera 等系统 App——系统相机切
+//   后台后服务端仍保留其相机占用，状态栏绿点不消失，只有杀掉相机进程才释放。
+//   现统一为“按 applicationID 精确分类 + 录像状态门控”：明确的其它 App 一律透传
+//   原 IMP；身份未知且未录像时 fail-open 透传；状态文件缺失/异常也按未录像处理。
+//   所有决策异常一律 fail-open 调原 IMP，绝不能拖垮 mediaserverd。
 // =============================================================================
 
 // 已替换方法的原 IMP 表。key = "类名|selector|i/c"，value = 原 IMP 指针。
@@ -60,26 +68,102 @@ static void axs_yincamera_forceLoadFrameworks(void) {
     });
 }
 
-#pragma mark - 客户端识别（尽量精准，避免影响其它 App 的相机策略）
+#pragma mark - 客户端识别（精准区分 SpringBoard 采集端 / 其它 App / 未知）
 
-static NSString *axs_yincamera_detectClientID(id self) {
-    if (!self) return nil;
-    // 前 4 个 key 严格对齐 SneakySupport 0x4434 反汇编出的客户端身份字段：
-    // applicationID / clientApplicationID / bundleID / bundleIdentifier。
+// 直接按 selector 取字符串（比 KVC 更稳：部分私有属性 KVC 会因访问控制抛异常）。
+static NSString *axs_yincamera_stringFromSelector(id obj, SEL sel) {
+    if (!obj || !sel) return nil;
+    @try {
+        if (![obj respondsToSelector:sel]) return nil;
+        id value = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
+            return (NSString *)value;
+        }
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+// 从一个对象上按候选字段名取客户端身份字符串（直接方法调用 + KVC 双路径）。
+// 前 4 个 key 严格对齐 SneakySupport 0x4434 反汇编出的客户端身份字段：
+// applicationID / clientApplicationID / bundleID / bundleIdentifier。
+static NSString *axs_yincamera_identityFromObject(id obj) {
+    if (!obj) return nil;
     NSArray<NSString *> *keys = @[
         @"applicationID", @"clientApplicationID", @"bundleID", @"bundleIdentifier",
         @"clientID", @"clientIdentifier", @"clientBundleID",
         @"clientProcessName", @"processName", @"clientName", @"applicationIdentifier"
     ];
     for (NSString *key in keys) {
+        SEL sel = NSSelectorFromString(key);
+        NSString *value = axs_yincamera_stringFromSelector(obj, sel);
+        if (value.length > 0) return value;
         @try {
-            id value = [self valueForKey:key];
-            if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
-                return (NSString *)value;
+            id kv = [obj valueForKey:key];
+            if ([kv isKindOfClass:[NSString class]] && [(NSString *)kv length] > 0) {
+                return (NSString *)kv;
             }
         } @catch (__unused NSException *e) {}
     }
-    // 兜底：遍历 ivar，找名字里带 applicationid/clientid/bundleid 的字符串。
+    return nil;
+}
+
+// monitor 通常持有 _client / client 身份对象（iOS17 头文件实证：
+// FigCaptureClientApplicationStateMonitor._client 为 ...MonitorClient，后者自带
+// applicationID 与 hasBackgroundCameraAccess）。递归一层从持有者上取身份。
+static NSString *axs_yincamera_identityFromClientHolder(id self) {
+    if (!self) return nil;
+    NSArray<NSString *> *holderSels = @[
+        @"client", @"_client", @"clientObject", @"applicationStateMonitorClient",
+        @"stateMonitorClient", @"monitorClient", @"captureClient"
+    ];
+    for (NSString *selName in holderSels) {
+        SEL sel = NSSelectorFromString(selName);
+        id holder = nil;
+        @try {
+            if ([self respondsToSelector:sel]) {
+                holder = ((id (*)(id, SEL))objc_msgSend)(self, sel);
+            }
+        } @catch (__unused NSException *e) {}
+        if (!holder) {
+            @try { holder = [self valueForKey:selName]; } @catch (__unused NSException *e) {}
+        }
+        if (holder && holder != self) {
+            NSString *idv = axs_yincamera_identityFromObject(holder);
+            if (idv.length > 0) return idv;
+        }
+    }
+    // ivar 兜底：遍历名字含 client 的对象 ivar，再从其上取身份（仅一层，类型校验防野指针）。
+    @try {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(object_getClass(self), &count);
+        for (unsigned int i = 0; i < count; i++) {
+            const char *ivarNameC = ivar_getName(ivars[i]);
+            NSString *ivarName = [NSString stringWithUTF8String:ivarNameC ?: ""];
+            if (![ivarName.lowercaseString containsString:@"client"]) continue;
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!type || type[0] != '@') continue;  // 只处理对象类型 ivar
+            id holder = object_getIvar(self, ivars[i]);
+            if (!holder || holder == self) continue;
+            NSString *idv = axs_yincamera_identityFromObject(holder);
+            if (idv.length > 0) {
+                free(ivars);
+                return idv;
+            }
+        }
+        free(ivars);
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static NSString *axs_yincamera_detectClientID(id self) {
+    if (!self) return nil;
+    // 1) self 自身直接携带身份（Client 对象，或自带 applicationID 的 Monitor）。
+    NSString *idv = axs_yincamera_identityFromObject(self);
+    if (idv.length > 0) return idv;
+    // 2) self 是 monitor，身份在其持有的 client 对象上。
+    idv = axs_yincamera_identityFromClientHolder(self);
+    if (idv.length > 0) return idv;
+    // 3) 兜底：遍历 self 的 ivar，找名字带 applicationid/clientid/bundleid 的字符串。
     @try {
         unsigned int count = 0;
         Ivar *ivars = class_copyIvarList(object_getClass(self), &count);
@@ -102,59 +186,81 @@ static NSString *axs_yincamera_detectClientID(id self) {
     return nil;
 }
 
-#pragma mark - 决策：是否吞掉这次“客户端进入后台”的状态上报
+#pragma mark - 录像状态（跨进程文件）与统一干预门控
 
 // 读取跨进程状态文件，判断 SpringBoard 侧当前是否正在录像（供守护进程决策）。
-// fail-safe：文件缺失 / 读取异常 / 格式不符时返回 YES（按“可能在录像”保守处理，
-// 维持 v5.2 以来的保活行为，绝不在后台录像时误放行导致 reason=1 撤销）。
+// v5.10.12 起改为 fail-open：文件缺失 / 读取异常 / 格式不符 / video=0 一律视为“未录像”。
+// 原因：无法确认在录像时绝不能干预任何客户端，优先保证系统相机等正常 App 的原生
+// 前后台策略（修复“系统相机切后台后绿点不消失、只有杀后台才消失”）。插件自己的
+// SpringBoard 采集端通常能被 applicationID 明确识别，不依赖本文件兜底。
 static BOOL axs_yincamera_ourRecordingActive(void) {
     @try {
         NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:AxsYinCameraStatePath];
-        if (![st isKindOfClass:[NSDictionary class]]) return YES;
+        if (![st isKindOfClass:[NSDictionary class]]) return NO;
         return [st[AxsYinCameraStateVideo] boolValue];
     } @catch (__unused NSException *e) {
-        return YES;
+        return NO;
     }
 }
 
-static BOOL axs_yincamera_shouldSwallowStateUpdate(id self, SEL _cmd, id condition, id newValue) {
-    NSDictionary *prefs = axs_yincamera_readPreferences();
-    BOOL enabled = [prefs[@"enabled"] boolValue];
-    if (!enabled) {
-        return NO;  // 总开关关闭：完全放行，恢复系统原生策略
-    }
+typedef NS_ENUM(NSInteger, AxsYinCameraClientKind) {
+    AxsYinCameraClientKindUnknown = 0,
+    AxsYinCameraClientKindOurs = 1,   // com.apple.springboard：插件采集端
+    AxsYinCameraClientKindOther = 2, // 明确的其它 App（com.apple.camera 等）
+};
 
+static AxsYinCameraClientKind axs_yincamera_classifyClient(id self, NSString **outID) {
     NSString *clientID = axs_yincamera_detectClientID(self);
+    if (outID) *outID = clientID;
+    if (clientID.length == 0) return AxsYinCameraClientKindUnknown;
     NSString *lower = clientID.lowercaseString;
     // 对齐 SneakySupport 0x4434：精确匹配 com.apple.springboard / SpringBoard，
     // 同时保留 containsString 兜底（部分版本带前缀/后缀）。
-    BOOL isSpringBoard = clientID.length > 0 &&
-        ([lower isEqualToString:@"com.apple.springboard"] ||
-         [lower isEqualToString:@"springboard"] ||
-         [lower containsString:@"springboard"]);
-    // 明确识别为其它 App 客户端（含 bundle id 形态但不含 springboard）→ 放行，不影响别的 App。
-    BOOL isOtherClient = clientID.length > 0 && !isSpringBoard;
-
-    // 基础判定（默认保守保活）：
-    //  - 明确是 SpringBoard 客户端 → 吞掉（我们的采集端，阻止后台/锁屏撤销）；
-    //  - 明确是其它 App 客户端 → 放行（尊重系统策略，避免误伤）；
-    //  - 无法识别 clientID → 先按“吞掉”保守处理：filter 已把本 dylib 限定注入
-    //    SpringBoard 与相机守护进程，守护进程内状态回调绝大多数对应 SB 采集会话；
-    //    若因字段名差异识别不到而直接放行，会重现 v5.2 的 reason=1 失败。
-    //    下方 v5.10.7 再对“明确未录像”的未知客户端做放行收紧。
-    BOOL swallow = !isOtherClient;
-
-    // v5.10.7 安全收紧（仅作用于“无法识别 clientID”的未知客户端）：
-    // 若跨进程状态文件明确显示本插件当前未录像，则该未知回调更可能来自系统相机
-    // App 等其它客户端的后台释放；放行以尊重系统原生相机策略，避免误吞释放事件
-    // 导致相机不释放、状态栏绿点/橙点在 App 切后台后残留（杀后台才消失）。
-    // 录像中或状态无法确认时保持吞掉，后台录像保活不受影响（不重现 v5.2 reason=1）。
-    if (swallow && !isSpringBoard && clientID.length == 0 &&
-        !axs_yincamera_ourRecordingActive()) {
-        swallow = NO;
+    if ([lower isEqualToString:@"com.apple.springboard"] ||
+        [lower isEqualToString:@"springboard"] ||
+        [lower containsString:@"springboard"]) {
+        return AxsYinCameraClientKindOurs;
     }
+    return AxsYinCameraClientKindOther;
+}
 
-    return swallow;
+// 统一门控：本次服务端调用是否允许插件干预（吞状态 / 强后台权限 / 身份伪装）。
+//  - 总开关关闭：绝不干预，完全恢复系统原生策略；
+//  - 明确是 SpringBoard 采集端：干预（后台/锁屏录像保活）；
+//  - 明确是其它 App（含系统相机 com.apple.camera 及任何第三方 App）：绝不干预，
+//    完全透传原 IMP，避免误伤导致其切后台不释放相机、状态栏指示灯残留；
+//  - 身份无法识别：仅在插件确实正在录像时保守干预（兜底，避免 v5.2 reason=1 回归），
+//    未录像时一律透传（fail-open）。
+static BOOL axs_yincamera_shouldInterveneForClient(id self) {
+    @try {
+        NSDictionary *prefs = axs_yincamera_readPreferences();
+        if (![prefs[@"enabled"] boolValue]) return NO;
+
+        AxsYinCameraClientKind kind = axs_yincamera_classifyClient(self, NULL);
+        switch (kind) {
+            case AxsYinCameraClientKindOurs:
+                return YES;
+            case AxsYinCameraClientKindOther:
+                return NO;
+            case AxsYinCameraClientKindUnknown:
+            default:
+                return axs_yincamera_ourRecordingActive();
+        }
+    } @catch (__unused NSException *e) {
+        return NO;  // 决策异常 fail-open，绝不拖垮 mediaserverd
+    }
+}
+
+// 全局锁状态 hook（deviceLocked / setDeviceLocked:）没有 per-client 身份，
+// 仅在插件录像窗口内干预（锁屏后台保活）；未录像时完全透传，不影响正常使用。
+static BOOL axs_yincamera_shouldInterveneForLockState(void) {
+    @try {
+        NSDictionary *prefs = axs_yincamera_readPreferences();
+        if (![prefs[@"enabled"] boolValue]) return NO;
+        return axs_yincamera_ourRecordingActive();
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
 }
 
 #pragma mark - bridge（替换后的 IMP）
@@ -179,7 +285,9 @@ static IMP axs_yincamera_lookupOrig(id self, SEL _cmd) {
 // -[FigCaptureClientSessionMonitor _updateClientStateCondition:newValue:]
 static void axs_yincamera_updateStateBridge(id self, SEL _cmd, id condition, id newValue) {
     @try {
-        if (axs_yincamera_shouldSwallowStateUpdate(self, _cmd, condition, newValue)) {
+        // 仅对 SpringBoard 采集端（或录像中的未知客户端）吞掉后台状态上报；
+        // 系统相机等明确的其它 App 一律透传，保证其切后台时系统正常撤销相机。
+        if (axs_yincamera_shouldInterveneForClient(self)) {
             return;  // 吞掉：不调用原实现，mediaserverd 不会据此撤销相机
         }
     } @catch (__unused NSException *e) {
@@ -200,16 +308,13 @@ static void axs_yincamera_updateStateBridge(id self, SEL _cmd, id condition, id 
 // 命中条件：总开关开 + 本对象确实是 SpringBoard 客户端（复用同一套身份判定）。
 static BOOL axs_yincamera_isEqualToStringBridge(id self, SEL _cmd, NSString *other) {
     @try {
-        NSDictionary *prefs = axs_yincamera_readPreferences();
-        if ([prefs[@"enabled"] boolValue] && [other isKindOfClass:[NSString class]]) {
+        if ([other isKindOfClass:[NSString class]]) {
             NSString *target = [(NSString *)other lowercaseString];
             if ([target isEqualToString:@"com.apple.springboard"] ||
                 [target isEqualToString:@"springboard"]) {
-                // 仅当本客户端能被识别为 SpringBoard 时才伪装；识别不到也放行伪装，
-                // 因为采集端确实在 SpringBoard 进程（filter 已保证只注入该进程/守护进程）。
-                NSString *clientID = axs_yincamera_detectClientID(self);
-                if (clientID.length == 0 ||
-                    [[clientID lowercaseString] containsString:@"springboard"]) {
+                // 仅当本对象属于插件采集端（明确 SB，或录像中的未知客户端）时才伪装成 SB；
+                // 明确的其它 App（系统相机等）绝不伪装，走原生字符串比较。
+                if (axs_yincamera_shouldInterveneForClient(self)) {
                     return YES;
                 }
             }
@@ -222,11 +327,14 @@ static BOOL axs_yincamera_isEqualToStringBridge(id self, SEL _cmd, NSString *oth
     return NO;
 }
 
-// -[... hasBackgroundCameraAccess] → 总开关开启时强 YES
+// -[... hasBackgroundCameraAccess]
+// v5.10.12 关键修复：旧实现只要总开关开就对所有客户端强返 YES，导致系统相机 App
+// 切后台后仍被服务端授予后台相机权限、相机不释放、状态栏绿点残留（杀后台才消失）。
+// 现在仅对插件自己的 SpringBoard 采集端（或录像中的未知客户端）强 YES；
+// 系统相机等其它 App 一律调用原 IMP，返回系统原生的后台权限判定。
 static BOOL axs_yincamera_bgAccessBridge(id self, SEL _cmd) {
     @try {
-        NSDictionary *prefs = axs_yincamera_readPreferences();
-        if ([prefs[@"enabled"] boolValue]) {
+        if (axs_yincamera_shouldInterveneForClient(self)) {
             return YES;
         }
     } @catch (__unused NSException *e) {}
@@ -237,11 +345,10 @@ static BOOL axs_yincamera_bgAccessBridge(id self, SEL _cmd) {
     return NO;
 }
 
-// -[... deviceLocked] → 总开关开启时强 NO（服务端认为设备未锁定，锁屏也不撤相机）
+// -[... deviceLocked] → 仅录像窗口内强 NO（服务端认为设备未锁定，锁屏也不撤相机）
 static BOOL axs_yincamera_deviceLockedBridge(id self, SEL _cmd) {
     @try {
-        NSDictionary *prefs = axs_yincamera_readPreferences();
-        if ([prefs[@"enabled"] boolValue]) {
+        if (axs_yincamera_shouldInterveneForLockState()) {
             return NO;
         }
     } @catch (__unused NSException *e) {}
@@ -252,11 +359,10 @@ static BOOL axs_yincamera_deviceLockedBridge(id self, SEL _cmd) {
     return NO;
 }
 
-// -[... setDeviceLocked:] → 总开关开启时吞掉，阻止服务端把锁定状态置为 YES
+// -[... setDeviceLocked:] → 仅录像窗口内吞掉，阻止服务端把锁定状态置为 YES
 static void axs_yincamera_setDeviceLockedBridge(id self, SEL _cmd, BOOL locked) {
     @try {
-        NSDictionary *prefs = axs_yincamera_readPreferences();
-        if ([prefs[@"enabled"] boolValue]) {
+        if (axs_yincamera_shouldInterveneForLockState()) {
             return;  // 吞掉锁定写入
         }
     } @catch (__unused NSException *e) {}

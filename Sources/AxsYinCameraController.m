@@ -10,6 +10,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <string.h>
+#import <sys/stat.h>
 
 // =============================================================================
 //  双进程架构（对标同机已验证的 SneakyCam / K2gecamen）
@@ -231,6 +232,21 @@ static void axs_yincamera_installNotifications(void) {
             } @catch (__unused NSException *e) {}
 
             if (isSB) {
+                // 跨进程状态文件基线：仅在文件不存在时写一个明确的“未录像”，保证守护进程
+                // 启动后能读到 video=0（而非文件缺失），并放开 0666 权限供各守护进程读取。
+                // 只在缺失时创建，绝不覆盖已有真实录像状态（此时 SB 刚启动，不可能在录像）。
+                @try {
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    if (![fm fileExistsAtPath:AxsYinCameraStatePath]) {
+                        NSDictionary *baseline = @{
+                            AxsYinCameraStateVideo: @NO,
+                            AxsYinCameraStateVideoOwner: @(0),
+                        };
+                        [baseline writeToFile:AxsYinCameraStatePath atomically:YES];
+                        chmod(AxsYinCameraStatePath.fileSystemRepresentation, 0666);
+                    }
+                } @catch (__unused NSException *e) {}
+
                 @try { axs_yincamera_installVolumeHooks(); }
                 @catch (__unused NSException *e) {}
                 // 录像时隐藏状态栏绿点/橙点与控制中心相机/麦克风提示（内部自带类延迟加载重试）。

@@ -9,6 +9,7 @@
 #import <CoreHaptics/CoreHaptics.h>
 #import <unistd.h>
 #import <errno.h>
+#import <sys/stat.h>
 
 // 采集执行器（mediaserverd/cameracaptured）可能以 root 运行，产物文件与目录
 // 需归还给 mobile(501:501)，否则 Filza/相册/其他 App 无法正常访问。失败无害。
@@ -99,6 +100,9 @@ static void axs_yincamera_chownToMobile(NSString *path) {
                         clean[AxsYinCameraStateVideo] = @NO;
                         clean[AxsYinCameraStateVideoOwner] = @(0);
                         [clean writeToFile:AxsYinCameraStatePath atomically:YES];
+                        @try {
+                            chmod(AxsYinCameraStatePath.fileSystemRepresentation, 0666);
+                        } @catch (__unused NSException *e) {}
                     }
                 }
             } @catch (__unused NSException *e) {}
@@ -729,6 +733,11 @@ static void axs_yincamera_chownToMobile(NSString *path) {
         }
     }
     [state writeToFile:AxsYinCameraStatePath atomically:YES];
+    // 原子写入经临时文件 rename，最终权限可能受 umask 影响；显式放开为 0666，
+    // 保证 mediaserverd/cameracaptured 等不同用户的守护进程都能读到录像状态。
+    @try {
+        chmod(AxsYinCameraStatePath.fileSystemRepresentation, 0666);
+    } @catch (__unused NSException *e) {}
 }
 
 #pragma mark - 录像
@@ -879,6 +888,9 @@ static void axs_yincamera_chownToMobile(NSString *path) {
         cleanState[AxsYinCameraStateVideo] = @NO;
         cleanState[AxsYinCameraStateVideoOwner] = @(0);
         [cleanState writeToFile:AxsYinCameraStatePath atomically:YES];
+        @try {
+            chmod(AxsYinCameraStatePath.fileSystemRepresentation, 0666);
+        } @catch (__unused NSException *e) {}
     }
     if (![self axs_yincamera_cfgBool:@"recordVideo" def:YES]) {
         [self axs_yincamera_broadcastState];

@@ -4,7 +4,7 @@ iOS 17 越狱隐私相机插件：后台录像、音量键手势、自定义振�
 相册/文件夹二选一保存、Filza 一键直达录像目录。
 
 - 适用环境：iPhone 13（刘海屏）/ iOS 17.0 / NathanLR 越狱 + ElleKit（rootless）
-- 最新版本：**5.10.11-33**（对应 CI run #33，deb 与本源码 commit 一致）
+- 最新版本：**5.10.12**（修复系统相机 App 切后台后状态栏绿点不消失、需杀后台才熄灭的问题；CI 构建号见 Releases）
 - 偏好域：`com.axs.yincamera`
 - 录像目录：`/var/mobile/Media/Camera`
 - 偏好 plist：`/var/mobile/Library/Preferences/com.axs.yincamera.plist`
