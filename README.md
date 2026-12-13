@@ -1,10 +1,13 @@
 # 摄隐 YinCamera（com.axs.yincamera）
 
-iOS 17 越狱隐私相机插件：后台录像、音量键手势、自定义振动、状态栏绿点/橙点隐藏、
+iOS 16 / iOS 17 越狱隐私相机插件：后台录像、音量键手势、自定义振动、状态栏绿点/橙点隐藏、
 相册/文件夹二选一保存、Filza 一键直达录像目录。
 
-- 适用环境：iPhone 13（刘海屏）/ iOS 17.0 / NathanLR 越狱 + ElleKit（rootless）
-- 最新版本：**5.10.12**（修复系统相机 App 切后台后状态栏绿点不消失、需杀后台才熄灭的问题；CI 构建号见 Releases）
+- 适用环境（同一 deb，rootless + ElleKit，安装路径 `/var/jb/Library/MobileSubstrate/DynamicLibraries/`）：
+  - iOS 17.0 / NathanLR 越狱（iPhone 13 刘海屏，已真机验证）；
+  - iOS 16.x / 多巴胺 Dopamine 越狱（iOS 16.0–16.6.1，按设备芯片有版本矩阵限制，见下）。
+- 最新版本：**5.10.13**（兼容 iOS16 Dopamine：iOS16 后台保活改由 `FigCaptureClientSessionMonitorClient.hasBackgroundCameraAccess` 承担，新增 dyld 事件驱动补扫；延续 5.10.12 的系统相机绿点门控修复。CI 构建号见 Releases）
+- Dopamine 设备矩阵提醒：A12+ 不支持 iOS 16.6–16.6.1；A15–A16/M2（含 iPhone 13）不支持 iOS 16.5.1–16.6，iPhone 13 用 Dopamine 需 iOS 16.0–16.5。Dopamine 需在 Sileo 先装 ElleKit 与 PreferenceLoader。
 - 偏好域：`com.axs.yincamera`
 - 录像目录：`/var/mobile/Media/Camera`
 - 偏好 plist：`/var/mobile/Library/Preferences/com.axs.yincamera.plist`
