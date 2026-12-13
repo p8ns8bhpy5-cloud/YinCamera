@@ -65,9 +65,31 @@ scripts/postinst                      安装后脚本（不主动 killall Spring
   全部产物（单段主文件 / 多段碎片 / 合并临时文件），文件夹最终为空，面板隐藏 Filza 入口。
   相册保存失败或未授权时保留文件夹文件兜底，避免丢视频。
 
+## iOS16 Dopamine 真机诊断（可选，默认关闭）
+
+Dopamine 上 `mediaserverd` / `cameracaptured` 等守护进程是否被注入、iOS16 的
+`FigCaptureClientSessionMonitorClient.hasBackgroundCameraAccess` 是否命中，是 iOS16
+后台/锁屏保活的关键。DaemonHook 内置**默认关闭**的诊断日志（不写文件、不影响行为）：
+
+1. 用 Filza 打开 `/var/mobile/Library/Preferences/com.axs.yincamera.plist`，新增布尔键
+   `daemonDebug = true`（或用 `plutil -replace daemonDebug -bool YES <plist>`）。
+2. 注销/重启 SpringBoard 后，守护进程会在下次 rescan（最多 30s 或相机框架加载时）刷新开关；
+   若要看到进程启动瞬间的 `install 开始` 日志，可在终端执行 `killall mediaserverd`
+   （系统会自动拉起）后再操作一次相机。
+3. 用 Mac 控制台（Console.app，选设备，搜索 `YinCameraDaemon`）或终端
+   `log stream --predicate 'eventMessage CONTAINS "YinCameraDaemon"'` 查看。
+4. 关键行含义：
+   - `install 开始 pid=… proc=mediaserverd`：**守护进程注入成功**（若只有 SpringBoard 行、
+     没有 mediaserverd/cameracaptured 行，说明 Dopamine 未注入该守护进程，需检查越狱注入设置）。
+   - `hook 安装 …FigCaptureClientSessionMonitorClient|hasBackgroundCameraAccess|i`：iOS16 核心 hook 已挂上。
+   - `rescan 完成：FigCapture 类 N 个，累计已挂 hook M 个`：N=0 说明 CMCapture 类尚未加载/未注入。
+   - `client 决策 enabled=1 kind=0/1/2 class=…`：kind 0=插件采集端(Ours)、1=明确其它 App(Other)、
+     2=未知(Unknown)；系统相机应稳定为 kind=1 并透传，这是绿点不残留的保证。
+5. 排查完把 `daemonDebug` 改回 `false`（或删除该键）即可。
+
 ## 备注
 
-- 日志系统已于 5.10.10 彻底移除（不再生成 `YinCamera.log`）；如需排查可从 git 历史
-  `00e94f9` 及之前取回。
+- 主日志文件 `YinCamera.log` 已于 5.10.10 移除；5.10.13 起 DaemonHook 另设默认关闭的
+  `daemonDebug` 系统日志（见上节，走 NSLog/统一日志，不落地文件）。
 - 真机踩坑换来的稳定性兜底（手势按住检测、录像降级矩阵、6s 超时、孤儿 owner 接管、
   中断分段续录、合并失败降级、绿点延迟补应用等）均保留，改动前请先通读对应注释。

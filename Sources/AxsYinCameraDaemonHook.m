@@ -4,6 +4,8 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
+#import <stdarg.h>        // va_list（诊断日志可变参数）
+#import <unistd.h>        // getpid（诊断日志）
 #import <mach-o/dyld.h>   // _dyld_register_func_for_add_image（惰性框架事件驱动补扫）
 
 // =============================================================================
@@ -68,6 +70,33 @@ static NSMutableSet<NSString *> *axs_yincamera_hookedKeys(void) {
     dispatch_once(&once, ^{ set = [NSMutableSet set]; });
     return set;
 }
+
+#pragma mark - 诊断日志（默认关闭，供 iOS16 Dopamine 真机排查注入/命中）
+
+// 诊断开关缓存：bridge 为高频路径，只读此静态变量（零文件 IO）；在 install/rescan
+// 时由 axs_yincamera_refreshDaemonDebug 从偏好 daemonDebug 刷新。默认 NO，不影响行为。
+static BOOL axs_yincamera_daemonDebug = NO;
+
+static BOOL axs_yincamera_refreshDaemonDebug(void) {
+    @try {
+        axs_yincamera_daemonDebug = [axs_yincamera_readPreferences()[@"daemonDebug"] boolValue];
+    } @catch (__unused NSException *e) {
+        axs_yincamera_daemonDebug = NO;
+    }
+    return axs_yincamera_daemonDebug;
+}
+
+static void axs_yincamera_daemonLog(NSString *format, ...) {
+    if (!axs_yincamera_daemonDebug || format.length == 0) return;
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"[YinCameraDaemon] %@", msg);
+}
+
+// 宏包裹：debug 关闭时 if 条件为假，参数表达式不求值，避免高频 bridge 里的额外开销。
+#define AxsDaemonLog(...) do { if (axs_yincamera_daemonDebug) axs_yincamera_daemonLog(__VA_ARGS__); } while (0)
 
 #pragma mark - 框架加载（Celestial 私有类惰性注册）
 
@@ -258,9 +287,15 @@ static AxsYinCameraClientKind axs_yincamera_classifyClient(id self, NSString **o
 static BOOL axs_yincamera_shouldInterveneForClient(id self) {
     @try {
         NSDictionary *prefs = axs_yincamera_readPreferences();
-        if (![prefs[@"enabled"] boolValue]) return NO;
+        BOOL enabled = [prefs[@"enabled"] boolValue];
 
         AxsYinCameraClientKind kind = axs_yincamera_classifyClient(self, NULL);
+        if (axs_yincamera_daemonDebug) {
+            AxsDaemonLog(@"client 决策 enabled=%d kind=%ld class=%@",
+                         enabled, (long)kind, NSStringFromClass([self class]));
+        }
+        if (!enabled) return NO;
+
         switch (kind) {
             case AxsYinCameraClientKindOurs:
                 return YES;
@@ -451,6 +486,8 @@ static void axs_yincamera_installOne(Method method, Class cls, SEL sel, BOOL isC
         [axs_yincamera_hookedKeys() addObject:key];
     }
     method_setImplementation(method, bridge);
+    // 仅在“本次真正新挂”时记录（提前 return 的重复扫描不打，避免刷屏）。
+    AxsDaemonLog(@"hook 安装 %@", key);
 }
 
 // 扫描单个类的实例方法 + 类方法，命中目标 selector 即挂接。
@@ -524,14 +561,17 @@ static void axs_yincamera_hookClass(Class cls) {
 
 - (void)axs_yincamera_rescan {
     @synchronized (self) {
+        axs_yincamera_refreshDaemonDebug();
         axs_yincamera_forceLoadFrameworks();
 
         unsigned int count = 0;
         Class *classes = objc_copyClassList(&count);
         if (!classes) {
+            AxsDaemonLog(@"rescan: objc_copyClassList 返回空，跳过");
             return;
         }
 
+        NSUInteger figCaptureClasses = 0;
         for (unsigned int i = 0; i < count; i++) {
             Class cls = classes[i];
             const char *cname = class_getName(cls);
@@ -540,9 +580,13 @@ static void axs_yincamera_hookClass(Class cls) {
             // 只看 FigCapture 家族（服务端相机状态监控都在这个前缀下）。
             if (![name containsString:@"FigCapture"]) continue;
 
+            figCaptureClasses++;
             axs_yincamera_hookClass(cls);
         }
         free(classes);
+        AxsDaemonLog(@"rescan 完成：FigCapture 类 %lu 个，累计已挂 hook %lu 个",
+                     (unsigned long)figCaptureClasses,
+                     (unsigned long)[axs_yincamera_hookedKeys() count]);
     }
 }
 
@@ -600,6 +644,11 @@ static void axs_yincamera_dyldImageDidLoad(const struct mach_header *header, int
 - (void)axs_yincamera_install {
     if (self.installed) return;
     self.installed = YES;
+
+    // 诊断：能打印此行即证明 dylib 已被注入到当前守护进程（Dopamine/NathanLR 注入链正常）。
+    axs_yincamera_refreshDaemonDebug();
+    AxsDaemonLog(@"install 开始 pid=%d proc=%@（若在 mediaserverd/cameracaptured 等进程看到本行，说明守护进程注入成功）",
+                 getpid(), [NSProcessInfo processInfo].processName);
 
     // 1) 立即扫描一次（此时 CMCapture 可能已随 mediaserverd 启动加载）。
     [self axs_yincamera_rescan];
