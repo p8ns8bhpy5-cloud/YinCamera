@@ -7,6 +7,8 @@
 #import <stdarg.h>        // va_list（诊断日志可变参数）
 #import <unistd.h>        // getpid（诊断日志）
 #import <mach-o/dyld.h>   // _dyld_register_func_for_add_image（惰性框架事件驱动补扫）
+#import <os/lock.h>       // os_unfair_lock（热路径低开销锁）
+#import <mach/mach_time.h> // mach_absolute_time（缓存 TTL 兜底，无定时器）
 
 // =============================================================================
 //  守护进程服务端保活 hook（详见 .h 顶部架构说明）。
@@ -71,6 +73,43 @@ static NSMutableSet<NSString *> *axs_yincamera_hookedKeys(void) {
     return set;
 }
 
+// 热路径快速 orig 表：key = Class 指针（非字符串）+ SEL 指针，value = 原 IMP。
+// 安装时与 origMap 同步写入；bridge 内沿继承链用指针直查，避免每次
+// NSStringFromClass/stringWithFormat/NSStringFromSelector 与 @synchronized 开销。
+// 用 os_unfair_lock 保护（rescan 可能在启动后 30s 内新增条目），查找临界区极短。
+static NSMutableDictionary<NSString *, NSValue *> *g_axs_origFastMap = nil;
+static os_unfair_lock g_axs_origFastLock = OS_UNFAIR_LOCK_INIT;
+
+// 快速表 key：用 Class 指针地址 + SEL 指针地址拼成唯一字符串（仅安装侧拼接，热路径不拼）。
+static NSString *axs_yincamera_origFastKey(Class cls, SEL sel, BOOL isClassMethod) {
+    return [NSString stringWithFormat:@"%p|%p|%c", (void *)cls, (void *)sel, isClassMethod ? 'c' : 'i'];
+}
+
+static void axs_yincamera_origFastSet(Class cls, SEL sel, BOOL isClassMethod, IMP orig) {
+    if (!cls || !sel || !orig) return;
+    NSString *key = axs_yincamera_origFastKey(cls, sel, isClassMethod);
+    os_unfair_lock_lock(&g_axs_origFastLock);
+    if (!g_axs_origFastMap) g_axs_origFastMap = [NSMutableDictionary dictionary];
+    g_axs_origFastMap[key] = [NSValue valueWithPointer:orig];
+    os_unfair_lock_unlock(&g_axs_origFastLock);
+}
+
+// 热路径查找：沿继承链用 Class/SEL 指针直查快速表；未命中返回 NULL（调用方回退旧表）。
+static IMP axs_yincamera_origFastLookup(id self, SEL _cmd) {
+    BOOL isClassMethod = class_isMetaClass(object_getClass(self));
+    Class cls = isClassMethod ? (Class)self : object_getClass(self);
+    os_unfair_lock_lock(&g_axs_origFastLock);
+    IMP found = NULL;
+    while (cls) {
+        NSString *key = axs_yincamera_origFastKey(cls, _cmd, isClassMethod);
+        NSValue *v = g_axs_origFastMap[key];
+        if (v) { found = (IMP)[v pointerValue]; break; }
+        cls = class_getSuperclass(cls);
+    }
+    os_unfair_lock_unlock(&g_axs_origFastLock);
+    return found;
+}
+
 #pragma mark - 诊断日志（默认关闭，供 iOS16 Dopamine 真机排查注入/命中）
 
 // 诊断开关缓存：bridge 为高频路径，只读此静态变量（零文件 IO）；在 install/rescan
@@ -97,6 +136,149 @@ static void axs_yincamera_daemonLog(NSString *format, ...) {
 
 // 宏包裹：debug 关闭时 if 条件为假，参数表达式不求值，避免高频 bridge 里的额外开销。
 #define AxsDaemonLog(...) do { if (axs_yincamera_daemonDebug) axs_yincamera_daemonLog(__VA_ARGS__); } while (0)
+
+#pragma mark - 热路径缓存（省电核心：bridge 内零磁盘 IO / 零重反射 / 零字符串拼接）
+//
+// 这些 bridge 运行在 mediaserverd/cameracaptured 等 7×24 守护进程的相机状态机高频
+// 路径上。v5.10.13 之前每次调用都：读偏好 plist + 读录像状态 plist + 对 client 做
+// 十余次 selector/KVC/两次 class_copyIvarList 反射 + 加锁拼字符串查 orig。持续的磁盘
+// IO、堆分配与锁竞争会带来可感知的额外耗电。这里把“不变/低频变化”的结果缓存：
+//   1) 偏好：启动读一次，Darwin 偏好变更通知即时刷新，另加 5s TTL 兜底防通知丢失；
+//   2) 录像状态：SB 写状态后 post AxsYinCameraNotifyStateChanged 即时刷新，0.5s TTL 兜底；
+//   3) 客户端身份：同一 client 对象只反射一次（weak key 不延长生命周期）；
+//   4) orig IMP：安装后按 Class 指针 + SEL 直查，不再每次拼字符串/遍历继承链。
+// 所有缓存均 fail-open：任何异常都回退到“读盘/反射/透传原 IMP”，绝不改变门控正确性。
+
+static os_unfair_lock g_axs_cacheLock = OS_UNFAIR_LOCK_INIT;
+
+// 偏好缓存（不可变字典，锁内只做指针读写）。
+static NSDictionary *g_axs_prefsCache = nil;
+static uint64_t g_axs_prefsLastRead = 0;
+#define AXS_PREFS_TTL_NS (5ull * NSEC_PER_SEC)
+
+// 录像状态缓存。
+static BOOL g_axs_recordingCache = NO;
+static BOOL g_axs_recordingCacheValid = NO;
+static uint64_t g_axs_recordingLastRead = 0;
+#define AXS_RECORDING_TTL_NS (500ull * NSEC_PER_MSEC)
+
+// 客户端身份缓存：key=client 对象(weak)，value=applicationID 字符串(strong)。
+static NSMapTable *g_axs_identityCache = nil;
+
+static uint64_t axs_yincamera_now_ns(void) {
+    static mach_timebase_info_data_t tb;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&tb); });
+    uint64_t t = mach_absolute_time();
+    return t * (uint64_t)tb.numer / (uint64_t)tb.denom;
+}
+
+// 读取偏好（带缓存）。返回的字典在调用期间由 ARC 持有，线程安全。
+static NSDictionary *axs_yincamera_cachedPrefs(void) {
+    uint64_t now = axs_yincamera_now_ns();
+    os_unfair_lock_lock(&g_axs_cacheLock);
+    BOOL fresh = g_axs_prefsCache != nil && (now - g_axs_prefsLastRead) < AXS_PREFS_TTL_NS;
+    NSDictionary *cached = g_axs_prefsCache;
+    os_unfair_lock_unlock(&g_axs_cacheLock);
+    if (fresh) return cached;
+
+    // 锁外做磁盘 IO（避免阻塞其它线程的快速路径），双检后回写。
+    NSDictionary *disk = nil;
+    @try { disk = axs_yincamera_readPreferences(); } @catch (__unused NSException *e) { disk = nil; }
+    if (![disk isKindOfClass:[NSDictionary class]]) disk = @{};
+    os_unfair_lock_lock(&g_axs_cacheLock);
+    g_axs_prefsCache = disk;
+    g_axs_prefsLastRead = axs_yincamera_now_ns();
+    os_unfair_lock_unlock(&g_axs_cacheLock);
+    return disk;
+}
+
+// 偏好变更通知：立即失效，下次读取时重建（不直接读盘，避免在通知回调线程做 IO）。
+static void axs_yincamera_invalidatePrefsCache(void) {
+    os_unfair_lock_lock(&g_axs_cacheLock);
+    g_axs_prefsCache = nil;
+    g_axs_prefsLastRead = 0;
+    os_unfair_lock_unlock(&g_axs_cacheLock);
+}
+
+// 读取“插件是否正在录像”（带缓存 + TTL 兜底）。
+static BOOL axs_yincamera_cachedRecordingActive(void) {
+    uint64_t now = axs_yincamera_now_ns();
+    os_unfair_lock_lock(&g_axs_cacheLock);
+    BOOL fresh = g_axs_recordingCacheValid && (now - g_axs_recordingLastRead) < AXS_RECORDING_TTL_NS;
+    BOOL cached = g_axs_recordingCache;
+    os_unfair_lock_unlock(&g_axs_cacheLock);
+    if (fresh) return cached;
+
+    BOOL disk = NO;
+    @try {
+        NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:AxsYinCameraStatePath];
+        if ([st isKindOfClass:[NSDictionary class]]) {
+            disk = [st[AxsYinCameraStateVideo] boolValue];
+        }
+    } @catch (__unused NSException *e) { disk = NO; }
+    os_unfair_lock_lock(&g_axs_cacheLock);
+    g_axs_recordingCache = disk;
+    g_axs_recordingCacheValid = YES;
+    g_axs_recordingLastRead = axs_yincamera_now_ns();
+    os_unfair_lock_unlock(&g_axs_cacheLock);
+    return disk;
+}
+
+// 状态变更通知：立即失效，下次读取时重建。
+static void axs_yincamera_invalidateRecordingCache(void) {
+    os_unfair_lock_lock(&g_axs_cacheLock);
+    g_axs_recordingCacheValid = NO;
+    g_axs_recordingLastRead = 0;
+    os_unfair_lock_unlock(&g_axs_cacheLock);
+}
+
+// 客户端身份缓存查询：命中直接返回（不反射）；未命中返回 nil，由调用方反射后回填。
+static NSString *axs_yincamera_cachedIdentity(id client) {
+    if (!client) return nil;
+    os_unfair_lock_lock(&g_axs_cacheLock);
+    NSString *idv = nil;
+    if (g_axs_identityCache) idv = [g_axs_identityCache objectForKey:client];
+    os_unfair_lock_unlock(&g_axs_cacheLock);
+    return idv;
+}
+
+static void axs_yincamera_storeIdentity(id client, NSString *identity) {
+    if (!client || identity.length == 0) return;
+    os_unfair_lock_lock(&g_axs_cacheLock);
+    if (!g_axs_identityCache) {
+        // weak key：client 释放后自动移除，不延长其生命周期；strong value 持有 ID 字符串。
+        g_axs_identityCache = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory
+                                                    valueOptions:NSPointerFunctionsStrongMemory];
+    }
+    [g_axs_identityCache setObject:identity forKey:client];
+    os_unfair_lock_unlock(&g_axs_cacheLock);
+}
+
+// 守护进程内 Darwin 通知：偏好变更 / 录像状态变更 → 失效对应缓存。
+static void axs_yincamera_daemonCacheNotify(CFNotificationCenterRef center, void *observer,
+                                            CFStringRef name, const void *object, CFDictionaryRef info) {
+    (void)center; (void)observer; (void)object; (void)info;
+    NSString *note = (__bridge NSString *)name;
+    if ([note isEqualToString:AxsYinCameraPreferencesChanged]) {
+        axs_yincamera_invalidatePrefsCache();
+    } else if ([note isEqualToString:AxsYinCameraNotifyStateChanged]) {
+        axs_yincamera_invalidateRecordingCache();
+    }
+}
+
+static void axs_yincamera_installCacheObservers(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CFNotificationCenterRef nc = CFNotificationCenterGetDarwinNotifyCenter();
+        CFNotificationCenterAddObserver(nc, NULL, axs_yincamera_daemonCacheNotify,
+                                        (__bridge CFStringRef)AxsYinCameraPreferencesChanged,
+                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(nc, NULL, axs_yincamera_daemonCacheNotify,
+                                        (__bridge CFStringRef)AxsYinCameraNotifyStateChanged,
+                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    });
+}
 
 #pragma mark - 框架加载（Celestial 私有类惰性注册）
 
@@ -210,33 +392,45 @@ static NSString *axs_yincamera_identityFromClientHolder(id self) {
 
 static NSString *axs_yincamera_detectClientID(id self) {
     if (!self) return nil;
+    // 省电：同一 client 对象的身份固定，命中缓存直接返回，跳过十余次 selector/KVC/ivar 反射。
+    NSString *cached = axs_yincamera_cachedIdentity(self);
+    if (cached.length > 0) return cached;
+
+    NSString *result = nil;
     // 1) self 自身直接携带身份（Client 对象，或自带 applicationID 的 Monitor）。
     NSString *idv = axs_yincamera_identityFromObject(self);
-    if (idv.length > 0) return idv;
-    // 2) self 是 monitor，身份在其持有的 client 对象上。
-    idv = axs_yincamera_identityFromClientHolder(self);
-    if (idv.length > 0) return idv;
-    // 3) 兜底：遍历 self 的 ivar，找名字带 applicationid/clientid/bundleid 的字符串。
-    @try {
-        unsigned int count = 0;
-        Ivar *ivars = class_copyIvarList(object_getClass(self), &count);
-        for (unsigned int i = 0; i < count; i++) {
-            const char *ivarName = ivar_getName(ivars[i]);
-            NSString *name = [NSString stringWithUTF8String:ivarName ?: ""];
-            NSString *lower = name.lowercaseString;
-            if ([lower containsString:@"applicationid"] ||
-                [lower containsString:@"clientid"] ||
-                [lower containsString:@"bundleid"]) {
-                id value = object_getIvar(self, ivars[i]);
-                if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
-                    free(ivars);
-                    return (NSString *)value;
+    if (idv.length > 0) {
+        result = idv;
+    } else {
+        // 2) self 是 monitor，身份在其持有的 client 对象上。
+        idv = axs_yincamera_identityFromClientHolder(self);
+        if (idv.length > 0) {
+            result = idv;
+        } else {
+            // 3) 兜底：遍历 self 的 ivar，找名字带 applicationid/clientid/bundleid 的字符串。
+            @try {
+                unsigned int count = 0;
+                Ivar *ivars = class_copyIvarList(object_getClass(self), &count);
+                for (unsigned int i = 0; i < count; i++) {
+                    const char *ivarName = ivar_getName(ivars[i]);
+                    NSString *name = [NSString stringWithUTF8String:ivarName ?: ""];
+                    NSString *lower = name.lowercaseString;
+                    if ([lower containsString:@"applicationid"] ||
+                        [lower containsString:@"clientid"] ||
+                        [lower containsString:@"bundleid"]) {
+                        id value = object_getIvar(self, ivars[i]);
+                        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
+                            result = (NSString *)value;
+                            break;
+                        }
+                    }
                 }
-            }
+                free(ivars);
+            } @catch (__unused NSException *e) {}
         }
-        free(ivars);
-    } @catch (__unused NSException *e) {}
-    return nil;
+    }
+    if (result.length > 0) axs_yincamera_storeIdentity(self, result);
+    return result;
 }
 
 #pragma mark - 录像状态（跨进程文件）与统一干预门控
@@ -247,13 +441,8 @@ static NSString *axs_yincamera_detectClientID(id self) {
 // 前后台策略（修复“系统相机切后台后绿点不消失、只有杀后台才消失”）。插件自己的
 // SpringBoard 采集端通常能被 applicationID 明确识别，不依赖本文件兜底。
 static BOOL axs_yincamera_ourRecordingActive(void) {
-    @try {
-        NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:AxsYinCameraStatePath];
-        if (![st isKindOfClass:[NSDictionary class]]) return NO;
-        return [st[AxsYinCameraStateVideo] boolValue];
-    } @catch (__unused NSException *e) {
-        return NO;
-    }
+    // v5.10.14 省电：走缓存（Darwin 即时失效 + 0.5s TTL 兜底），不再每次读磁盘。
+    return axs_yincamera_cachedRecordingActive();
 }
 
 typedef NS_ENUM(NSInteger, AxsYinCameraClientKind) {
@@ -286,7 +475,7 @@ static AxsYinCameraClientKind axs_yincamera_classifyClient(id self, NSString **o
 //    未录像时一律透传（fail-open）。
 static BOOL axs_yincamera_shouldInterveneForClient(id self) {
     @try {
-        NSDictionary *prefs = axs_yincamera_readPreferences();
+        NSDictionary *prefs = axs_yincamera_cachedPrefs();
         BOOL enabled = [prefs[@"enabled"] boolValue];
 
         AxsYinCameraClientKind kind = axs_yincamera_classifyClient(self, NULL);
@@ -314,7 +503,7 @@ static BOOL axs_yincamera_shouldInterveneForClient(id self) {
 // 仅在插件录像窗口内干预（锁屏后台保活）；未录像时完全透传，不影响正常使用。
 static BOOL axs_yincamera_shouldInterveneForLockState(void) {
     @try {
-        NSDictionary *prefs = axs_yincamera_readPreferences();
+        NSDictionary *prefs = axs_yincamera_cachedPrefs();
         if (![prefs[@"enabled"] boolValue]) return NO;
         return axs_yincamera_ourRecordingActive();
     } @catch (__unused NSException *e) {
@@ -326,6 +515,10 @@ static BOOL axs_yincamera_shouldInterveneForLockState(void) {
 
 // 沿继承链查找原 IMP；与安装时写入的 key 规则一致。加锁与安装侧互斥，避免并发读写。
 static IMP axs_yincamera_lookupOrig(id self, SEL _cmd) {
+    // 省电：优先走 Class/SEL 指针快速表（无字符串拼接、无 @synchronized）。
+    IMP fast = axs_yincamera_origFastLookup(self, _cmd);
+    if (fast) return fast;
+
     BOOL isClassMethod = class_isMetaClass(object_getClass(self));
     Class cls = isClassMethod ? (Class)self : object_getClass(self);
     NSString *selName = NSStringFromSelector(_cmd);
@@ -484,6 +677,8 @@ static void axs_yincamera_installOne(Method method, Class cls, SEL sel, BOOL isC
         if (orig == bridge) return;
         axs_yincamera_origMap()[key] = [NSValue valueWithPointer:orig];
         [axs_yincamera_hookedKeys() addObject:key];
+        // 同步写热路径快速表（Class/SEL 指针 key），bridge 内零字符串直查。
+        axs_yincamera_origFastSet(cls, sel, isClassMethod, orig);
     }
     method_setImplementation(method, bridge);
     // 仅在“本次真正新挂”时记录（提前 return 的重复扫描不打，避免刷屏）。
@@ -559,8 +754,17 @@ static void axs_yincamera_hookClass(Class cls) {
     return self;
 }
 
+// 定时重试收敛：累计 hook 数连续两次 rescan 不变且已挂到至少 1 个，即认为目标类已
+// 全部就绪，后续梯度重试直接跳过，避免启动后 30s 内反复 objc_copyClassList 全量扫描。
+static NSUInteger g_axs_lastHookCount = 0;
+static NSUInteger g_axs_unchangedRounds = 0;
+static BOOL g_axs_rescanSettled = NO;
+
 - (void)axs_yincamera_rescan {
     @synchronized (self) {
+        // 注意：不能在此因 settled 直接 return——dyld 事件 / ensureHook 兜底触发的
+        // rescan 必须始终执行，以覆盖 Celestial/CMCapture 惰性加载出的新类。
+        // hookClass 内部按 key 幂等去重，重复扫描不会重复安装。
         axs_yincamera_refreshDaemonDebug();
         axs_yincamera_forceLoadFrameworks();
 
@@ -584,9 +788,18 @@ static void axs_yincamera_hookClass(Class cls) {
             axs_yincamera_hookClass(cls);
         }
         free(classes);
-        AxsDaemonLog(@"rescan 完成：FigCapture 类 %lu 个，累计已挂 hook %lu 个",
-                     (unsigned long)figCaptureClasses,
-                     (unsigned long)[axs_yincamera_hookedKeys() count]);
+
+        NSUInteger hooked = [axs_yincamera_hookedKeys() count];
+        if (hooked > 0 && hooked == g_axs_lastHookCount) {
+            g_axs_unchangedRounds++;
+            // 连续 2 轮数量不变即收敛（首轮立即扫描 + 1s 重试后通常已稳定）。
+            if (g_axs_unchangedRounds >= 2) g_axs_rescanSettled = YES;
+        } else {
+            g_axs_unchangedRounds = 0;
+        }
+        g_axs_lastHookCount = hooked;
+        AxsDaemonLog(@"rescan 完成：FigCapture 类 %lu 个，累计已挂 hook %lu 个，settled=%d",
+                     (unsigned long)figCaptureClasses, (unsigned long)hooked, g_axs_rescanSettled);
     }
 }
 
@@ -624,20 +837,23 @@ static void axs_yincamera_dyldImageDidLoad(const struct mach_header *header, int
                 }
             }
         }
-        BOOL relevant = YES;
+        // 省电：只在明确相关的相机/媒体框架加载时才全量 rescan。
+        // 旧条件 containsString:@"capture" 过宽（大量无关框架路径含 capture），会触发多余扫描。
+        BOOL relevant = NO;
         if (path) {
-            NSString *p = [NSString stringWithUTF8String:path];
-            NSString *lower = p.lowercaseString;
+            NSString *lower = [[NSString stringWithUTF8String:path] lowercaseString];
             relevant = [lower containsString:@"cmcapture"] ||
                        [lower containsString:@"celestial"] ||
                        [lower containsString:@"camerakit"] ||
-                       [lower containsString:@"capture"];
+                       [lower containsString:@"figcapture"] ||
+                       [lower containsString:@"cameracaptured"] ||
+                       [lower containsString:@"mediaserverd"];
         }
         if (relevant) {
             axs_yincamera_scheduleRescan();
         }
     } @catch (__unused NSException *e) {
-        axs_yincamera_scheduleRescan();
+        // 回调内异常不触发 rescan（避免异常路径反复调度全量扫描）；定时兜底仍在。
     }
 }
 
@@ -650,6 +866,9 @@ static void axs_yincamera_dyldImageDidLoad(const struct mach_header *header, int
     AxsDaemonLog(@"install 开始 pid=%d proc=%@（若在 mediaserverd/cameracaptured 等进程看到本行，说明守护进程注入成功）",
                  getpid(), [NSProcessInfo processInfo].processName);
 
+    // 省电：注册偏好/录像状态缓存的 Darwin 失效通知（热路径零读盘）。
+    axs_yincamera_installCacheObservers();
+
     // 1) 立即扫描一次（此时 CMCapture 可能已随 mediaserverd 启动加载）。
     [self axs_yincamera_rescan];
 
@@ -660,11 +879,13 @@ static void axs_yincamera_dyldImageDidLoad(const struct mach_header *header, int
     } @catch (__unused NSException *e) {}
 
     // 3) 定时梯度重试兜底，覆盖“类已注册但镜像回调遗漏/早期类未注册”等情况。
+    //    一旦连续两轮 hook 数不变（已收敛），后续定时 block 直接跳过，避免反复全量扫描。
     NSArray<NSNumber *> *delays = @[@1.0, @3.0, @8.0, @15.0, @30.0];
     for (NSNumber *delay in delays) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             @try {
+                if (g_axs_rescanSettled) return;  // 已收敛，跳过本次全量扫描
                 [[AxsYinCameraDaemonHook axs_yincamera_shared] axs_yincamera_rescan];
             } @catch (NSException *e) {
             }

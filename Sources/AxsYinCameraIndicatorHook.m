@@ -5,6 +5,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <os/lock.h>
 
 // =============================================================================
 //  录像时隐藏系统隐私指示器（iOS14+ 绿点=摄像头 / 橙点=麦克风）
@@ -93,8 +94,41 @@ static NSMutableDictionary<NSString *, NSValue *> *axs_yincamera_indicatorOrigMa
     return map;
 }
 
+// 热路径快速 orig 表：key = Class 指针 + SEL 指针，安装时同步写入，bridge 零字符串直查。
+static NSMutableDictionary<NSString *, NSValue *> *g_axs_indicatorFastMap = nil;
+static os_unfair_lock g_axs_indicatorFastLock = OS_UNFAIR_LOCK_INIT;
+
+static NSString *axs_yincamera_indicatorFastKey(Class cls, SEL sel) {
+    return [NSString stringWithFormat:@"%p|%p", (void *)cls, (void *)sel];
+}
+
+static void axs_yincamera_indicatorFastSet(Class cls, SEL sel, IMP orig) {
+    if (!cls || !sel || !orig) return;
+    NSString *key = axs_yincamera_indicatorFastKey(cls, sel);
+    os_unfair_lock_lock(&g_axs_indicatorFastLock);
+    if (!g_axs_indicatorFastMap) g_axs_indicatorFastMap = [NSMutableDictionary dictionary];
+    g_axs_indicatorFastMap[key] = [NSValue valueWithPointer:orig];
+    os_unfair_lock_unlock(&g_axs_indicatorFastLock);
+}
+
+static IMP axs_yincamera_indicatorFastLookup(Class cls, SEL sel) {
+    os_unfair_lock_lock(&g_axs_indicatorFastLock);
+    IMP found = NULL;
+    while (cls) {
+        NSValue *v = g_axs_indicatorFastMap[axs_yincamera_indicatorFastKey(cls, sel)];
+        if (v) { found = (IMP)v.pointerValue; break; }
+        cls = class_getSuperclass(cls);
+    }
+    os_unfair_lock_unlock(&g_axs_indicatorFastLock);
+    return found;
+}
+
 static IMP axs_yincamera_lookupIndicatorOrig(id self, SEL _cmd) {
     Class cls = object_getClass(self);
+    // 省电：优先走 Class/SEL 指针快速表（无字符串拼接），未命中再回退字符串表。
+    IMP fast = axs_yincamera_indicatorFastLookup(cls, _cmd);
+    if (fast) return fast;
+
     NSString *selName = NSStringFromSelector(_cmd);
     @synchronized (axs_yincamera_indicatorOrigMap()) {
         while (cls) {
@@ -363,6 +397,8 @@ static BOOL axs_yincamera_hookIndicatorOne(Class cls, SEL sel, AxsIndicatorHookK
         }
         // added=YES 时 class_addMethod 已在本类写入 bridge，origIMP 仍是父类实现。
         map[key] = [NSValue valueWithPointer:origIMP];
+        // 同步写热路径快速表（Class/SEL 指针 key），bridge 内零字符串直查。
+        axs_yincamera_indicatorFastSet(cls, sel, origIMP);
     }
     return YES;
 }
@@ -437,16 +473,19 @@ static NSUInteger axs_yincamera_attemptIndicatorInstall(void) {
     dispatch_once(&onceToken, ^{
         // 后台队列重试：SpringBoard.framework / ControlCenterUI.framework /
         // SystemStatusUI.framework 理论上在延迟 8s 安装时已加载，重试仅为覆盖极端延迟。
+        // 省电：梯度退避（0.5/1/2/4/8s），类全部就绪（retryable==0）立即停止，
+        // 避免固定 2s×12 次在启动早期反复 NSClassFromString/class_getInstanceMethod。
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            for (NSUInteger i = 0; i < 12; i++) {
+            static const NSTimeInterval delays[] = {0.5, 1.0, 2.0, 4.0, 8.0};
+            for (NSUInteger i = 0; i < sizeof(delays)/sizeof(delays[0]); i++) {
                 @autoreleasepool {
                     NSUInteger retryable = 0;
                     @try {
                         retryable = axs_yincamera_attemptIndicatorInstall();
                     } @catch (__unused NSException *e) {}
-                    if (retryable == 0) break;
+                    if (retryable == 0) return;  // 目标类均已处理，无需再等
                 }
-                [NSThread sleepForTimeInterval:2.0];
+                [NSThread sleepForTimeInterval:delays[i]];
             }
         });
 

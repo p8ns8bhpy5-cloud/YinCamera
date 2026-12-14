@@ -738,6 +738,11 @@ static void axs_yincamera_chownToMobile(NSString *path) {
     @try {
         chmod(AxsYinCameraStatePath.fileSystemRepresentation, 0666);
     } @catch (__unused NSException *e) {}
+    // 通知守护进程即时刷新录像状态缓存（省电：避免其在高频 hook 里轮询读盘）。
+    @try {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)AxsYinCameraNotifyStateChanged, NULL, NULL, TRUE);
+    } @catch (__unused NSException *e) {}
 }
 
 #pragma mark - 录像
