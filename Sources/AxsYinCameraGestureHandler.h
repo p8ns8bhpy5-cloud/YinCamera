@@ -21,3 +21,7 @@
 - (void)axs_yincamera_pressVolumeDownWithActions:(id)actions;
 
 @end
+
+// 音量键手势链路诊断日志（写 /var/mobile/Library/YinCamera.gesture.log，自动轮转）。
+// Controller 的 hook bridge 与 GestureHandler 状态机共用同一串行队列。
+void axs_yincamera_gestureLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);

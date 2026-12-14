@@ -16,3 +16,7 @@ static NSString *const AxsYinCameraNotifyEnsureHook = @"com.axs.yincamera.ensure
 // 录像状态文件变更：SpringBoard 每次 broadcastState 写盘后 post，守护进程收到后
 // 立即刷新“是否正在录像”缓存，避免在高频相机状态 hook 里反复读磁盘（省电）。
 static NSString *const AxsYinCameraNotifyStateChanged = @"com.axs.yincamera.state-changed";
+
+// SpringBoard 音量键手势诊断日志（仅手势/按键链路，供真机定位“锁屏久置首次长按失效”）。
+// 与守护进程日志分离，避免 mediaserverd 高频写入；文件 0666 供 Filza 直接读取/分享。
+static NSString *const AxsYinCameraGestureLogPath = @"/var/mobile/Library/YinCamera.gesture.log";

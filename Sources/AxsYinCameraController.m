@@ -92,6 +92,10 @@ static void axs_yincamera_volumeBridge(id self, SEL _cmd, id arg) {
         BOOL isUpKey = [sel containsString:@"Increase"] ||
                        [sel containsString:@"volumeUp"] ||
                        [sel containsString:@"UpButton"];
+        // 最上游诊断：只要 hook 被系统调用就记录（区分“事件没到 hook”与“状态机误判”）。
+        axs_yincamera_gestureLog(@"[hook] 命中 selector=%@ self=%@ orig=%@",
+                                 sel, NSStringFromClass([self class]),
+                                 orig ? @"yes" : @"NO");
         AxsYinCameraGestureHandler *h = [AxsYinCameraGestureHandler axs_yincamera_sharedHandler];
         // 传入 self：新 API 下即 SBVolumeHardwareButtonActions 实例，供长按到点读取
         // 系统维护的 _volumeXxxIsDown 真实按住状态（旧 API 兜底对象无该 ivar，内部自动降级）。
@@ -122,16 +126,23 @@ static void axs_yincamera_installVolumeHooks(void) {
 
     BOOL enabled = [axs_yincamera_readPreferences()[@"enabled"] boolValue];
     if (!enabled) {
+        axs_yincamera_gestureLog(@"[install] 总开关 enabled=NO，暂不安装音量键 hook");
         return;
     }
+
+    NSMutableArray<NSString *> *hit = [NSMutableArray array];
 
     // 1) iOS17 新硬件 API：SBVolumeHardwareButtonActions（带 modifiers 参数）。
     //    v5.8.1 起只 hook 两个“按下(Down)”方法。长按到点即触发一次并复位，不依赖松开；
     //    绝不 hook PressUp/Release 系列（iOS17 上它们是系统音量状态机内部方法，hook 会注销）。
     Class hw = NSClassFromString(@"SBVolumeHardwareButtonActions");
     if (hw) {
-        axs_yincamera_hookVolumeMethod(hw, @selector(volumeIncreasePressDownWithModifiers:), YES);
-        axs_yincamera_hookVolumeMethod(hw, @selector(volumeDecreasePressDownWithModifiers:), YES);
+        if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeIncreasePressDownWithModifiers:), YES))
+            [hit addObject:@"SBVolumeHardwareButtonActions.volumeIncreasePressDownWithModifiers:"];
+        if (axs_yincamera_hookVolumeMethod(hw, @selector(volumeDecreasePressDownWithModifiers:), YES))
+            [hit addObject:@"SBVolumeHardwareButtonActions.volumeDecreasePressDownWithModifiers:"];
+    } else {
+        axs_yincamera_gestureLog(@"[install] 未找到 SBVolumeHardwareButtonActions 类");
     }
 
     // 2) 旧 API：SBVolumeControl / VolumeControl 的 increase/decreaseVolumePressed（无参）。
@@ -147,7 +158,8 @@ static void axs_yincamera_installVolumeHooks(void) {
         for (NSString *selName in downSelectors) {
             SEL sel = NSSelectorFromString(selName);
             if (class_getInstanceMethod(cls, sel)) {
-                axs_yincamera_hookVolumeMethod(cls, sel, NO);
+                if (axs_yincamera_hookVolumeMethod(cls, sel, NO))
+                    [hit addObject:[NSString stringWithFormat:@"%@.%@", clsName, selName]];
             }
         }
     }
@@ -167,12 +179,15 @@ static void axs_yincamera_installVolumeHooks(void) {
         [candidates enumerateKeysAndObjectsUsingBlock:^(NSString *selName, NSNumber *dir, BOOL *stop) {
             SEL sel = NSSelectorFromString(selName);
             if (class_getInstanceMethod(sb, sel)) {
-                axs_yincamera_hookVolumeMethod(sb, sel, YES);
+                if (axs_yincamera_hookVolumeMethod(sb, sel, YES))
+                    [hit addObject:[NSString stringWithFormat:@"SpringBoard.%@", selName]];
             }
         }];
     }
 
     axs_yincamera_volumeHookInstalled = YES;
+    axs_yincamera_gestureLog(@"[install] 音量键 hook 安装完成，命中 %lu 个：%@",
+                             (unsigned long)hit.count, hit.count ? hit : @"（无，需关注）");
 }
 
 #pragma mark - Darwin 通知：配置变更补装 hook / 采集前守护进程保活
@@ -232,6 +247,8 @@ static void axs_yincamera_installNotifications(void) {
             } @catch (__unused NSException *e) {}
 
             if (isSB) {
+                axs_yincamera_gestureLog(@"[boot] 摄隐 SpringBoard 手势模块加载 pid=%d proc=%@",
+                                         getpid(), axs_yincamera_processName());
                 // 跨进程状态文件基线：仅在文件不存在时写一个明确的“未录像”，保证守护进程
                 // 启动后能读到 video=0（而非文件缺失），并放开 0666 权限供各守护进程读取。
                 // 只在缺失时创建，绝不覆盖已有真实录像状态（此时 SB 刚启动，不可能在录像）。
