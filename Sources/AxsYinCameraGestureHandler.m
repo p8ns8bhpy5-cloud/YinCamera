@@ -4,6 +4,7 @@
 #import "AxsYinCameraCommon.h"
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <UIKit/UIKit.h>
 #import <sys/stat.h>
 
